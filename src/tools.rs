@@ -1050,13 +1050,24 @@ pub struct AdoptArgs {
     pub confirm_host: bool,
 }
 
+pub const CONFIRM_HOST_ORDER: &str =
+    "run caddy.adopt first, apply required_host_change, then caddy.adopt --confirm-host";
+
 pub async fn adopt(
     c: &Caddy,
     persist_ready: bool,
     confirm_host: bool,
     dry_run: bool,
 ) -> Result<AdoptReport> {
-    let p = persist(c, dry_run).await?;
+    if confirm_host && !persist_ready {
+        bail!("{CONFIRM_HOST_ORDER}");
+    }
+    let p = persist(c, dry_run || confirm_host).await?;
+    // A persist flip in the same call would stamp host_confirmed over an
+    // autosave the restarted unit never resumed from.
+    if confirm_host && p.changed {
+        bail!("{CONFIRM_HOST_ORDER}");
+    }
     let mut warnings = p.warnings;
     if !confirm_host {
         warnings.push(HOST_RELOADS_CADDYFILE.to_string());
