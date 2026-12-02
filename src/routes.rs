@@ -564,7 +564,7 @@ fn join_or_none(names: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn sample() -> Value {
@@ -618,6 +618,84 @@ mod tests {
                     }
                 ]}
             }}}
+        })
+    }
+
+    pub(crate) fn adapted() -> Value {
+        json!({
+            "apps": {
+                "http": { "servers": { "srv0": { "listen": [":443"], "routes": [
+                    {
+                        "match": [{ "host": ["home.scottkey.me"] }],
+                        "handle": [{ "handler": "subroute", "routes": [
+                            { "handle": [
+                                { "handler": "headers", "response": { "set": {
+                                    "Strict-Transport-Security": ["max-age=31536000"] } } },
+                                { "encodings": { "gzip": {}, "zstd": {} },
+                                  "handler": "encode", "prefer": ["zstd", "gzip"] },
+                                { "handler": "reverse_proxy",
+                                  "upstreams": [{ "dial": "10.0.0.40:8123" }] }
+                            ]}
+                        ]}],
+                        "terminal": true
+                    },
+                    {
+                        "match": [{ "host": ["admin.scottkey.me"] }],
+                        "handle": [{ "handler": "subroute", "routes": [
+                            { "match": [{ "not": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] } }] }],
+                              "handle": [{ "handler": "static_response", "status_code": 403 }],
+                              "terminal": true },
+                            { "handle": [{ "handler": "reverse_proxy",
+                                           "upstreams": [{ "dial": "10.0.0.41:9000" }] }] }
+                        ]}],
+                        "terminal": true
+                    },
+                    {
+                        "match": [{ "host": ["app.scottkey.me"] }],
+                        "handle": [{ "handler": "subroute", "routes": [
+                            { "group": "group2", "match": [{ "path": ["/api/*"] }],
+                              "handle": [{ "handler": "subroute", "routes": [
+                                  { "handle": [{ "handler": "reverse_proxy",
+                                                 "upstreams": [{ "dial": "10.0.0.42:8080" }] }] }
+                              ]}] },
+                            { "group": "group2",
+                              "handle": [{ "handler": "subroute", "routes": [
+                                  { "handle": [{ "handler": "reverse_proxy",
+                                                 "upstreams": [{ "dial": "10.0.0.42:3000" }] }] }
+                              ]}] }
+                        ]}],
+                        "terminal": true
+                    },
+                    {
+                        "match": [{ "host": ["gitea.scottkey.me"] }],
+                        "handle": [{ "handler": "subroute", "routes": [
+                            { "match": [{
+                                "path_regexp": { "name": "lfs", "pattern": "^/.*\\.git/info/lfs/.*$" },
+                                "header": { "Accept": ["application/vnd.git-lfs+json"] } }],
+                              "handle": [{ "handler": "request_body", "max_size": 1073741824 }] },
+                            { "handle": [{ "handler": "reverse_proxy",
+                                           "upstreams": [{ "dial": "10.0.0.20:3000" }] }] }
+                        ]}],
+                        "terminal": true
+                    },
+                    {
+                        "match": [{ "host": ["caddy.scottkey.me"] }],
+                        "handle": [{ "handler": "subroute", "routes": [
+                            { "match": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] },
+                                          "header": { "Authorization": ["Bearer *"] } }],
+                              "handle": [{ "handler": "reverse_proxy",
+                                           "upstreams": [{ "dial": "127.0.0.1:2019" }] }],
+                              "terminal": true },
+                            { "handle": [{ "handler": "static_response", "status_code": 401 }] }
+                        ]}],
+                        "terminal": true
+                    }
+                ]}}},
+                "tls": { "automation": { "policies": [
+                    { "issuers": [{ "module": "acme", "challenges": { "dns": { "provider":
+                        { "name": "cloudflare", "api_token": "{env.CF_API_TOKEN}" } } } }] }
+                ]}}
+            }
         })
     }
 
@@ -955,5 +1033,43 @@ mod tests {
             true
         )
         .is_err());
+    }
+    #[test]
+    fn create_against_adapted_caddyfile_appends_and_keeps_existing_routes() {
+        let before = adapted();
+        let mut cfg = adapted();
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "new.scottkey.me",
+            &["10.0.0.50:8000".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Inserted);
+        assert_eq!(e.index, 5);
+        let after = routes(&cfg);
+        assert_eq!(after.len(), 6);
+        assert_eq!(&after[..5], &routes(&before)[..]);
+        assert_eq!(route_hosts(&after[5]), vec!["new.scottkey.me"]);
+        assert_eq!(cfg["apps"]["tls"], before["apps"]["tls"]);
+    }
+
+    #[test]
+    fn create_against_adapted_caddyfile_never_rewrites_an_existing_site() {
+        let opts = ProxyOptions::default();
+        for (host, up) in [
+            ("home.scottkey.me", "10.0.0.99:8123"),
+            ("admin.scottkey.me", "10.0.0.99:9000"),
+            ("app.scottkey.me", "10.0.0.99:3000"),
+            ("gitea.scottkey.me", "10.0.0.99:3000"),
+            ("caddy.scottkey.me", "10.0.0.99:2019"),
+        ] {
+            let mut cfg = adapted();
+            let r = create_route(&mut cfg, "srv0", host, &[up.into()], &opts, false);
+            assert!(r.is_err(), "{host}: {r:?}");
+            assert_eq!(cfg, adapted(), "{host}");
+        }
     }
 }
