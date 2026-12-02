@@ -41,6 +41,7 @@ pub struct RouteEdit {
     pub action: RouteAction,
     pub index: usize,
     pub changes: Vec<Change>,
+    pub warnings: Vec<String>,
 }
 
 pub fn list_routes(config: &Value) -> Vec<ProxyRoute> {
@@ -220,10 +221,20 @@ pub fn create_route(
         let same = route_upstreams(&before).as_deref() == Some(upstreams)
             && route_options(&before).as_ref() == Some(opts);
         if same {
+            let extra = unmanaged_handlers(before.get("handle").unwrap_or(&Value::Null));
+            let warnings = if extra.is_empty() {
+                vec![]
+            } else {
+                vec![format!(
+                    "route for {host} has additional handlers not managed by route.create: [{}]",
+                    extra.join(", ")
+                )]
+            };
             return Ok(RouteEdit {
                 action: RouteAction::Unchanged,
                 index: i,
                 changes: vec![],
+                warnings,
             });
         }
         if !replace {
@@ -248,6 +259,7 @@ pub fn create_route(
                 Some(before),
                 Some(route),
             )],
+            warnings: vec![],
         });
     }
     let at = routes
@@ -259,6 +271,7 @@ pub fn create_route(
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
+        warnings: vec![],
     })
 }
 
@@ -341,6 +354,7 @@ pub fn upsert_route(
                 action: RouteAction::Unchanged,
                 index: i,
                 changes: vec![],
+                warnings: vec![],
             });
         }
         routes[i] = after.clone();
@@ -352,6 +366,7 @@ pub fn upsert_route(
                 Some(before),
                 Some(after),
             )],
+            warnings: vec![],
         });
     }
     let at = routes
@@ -368,6 +383,7 @@ pub fn upsert_route(
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
+        warnings: vec![],
     })
 }
 
@@ -383,6 +399,7 @@ pub fn delete_route(config: &mut Value, server: &str, host: &str) -> Result<Rout
             action: RouteAction::Removed,
             index: i,
             changes: vec![Change::new(format!("{pointer}/{i}"), Some(before), None)],
+            warnings: vec![],
         });
     }
     let mut after = before.clone();
@@ -407,6 +424,7 @@ pub fn delete_route(config: &mut Value, server: &str, host: &str) -> Result<Rout
             Some(before),
             Some(after),
         )],
+        warnings: vec![],
     })
 }
 
@@ -454,6 +472,30 @@ fn handlers(handle: &Value, name: &str, out: &mut Vec<Value>) {
             _ => {}
         }
     }
+}
+
+fn unmanaged_handlers(handle: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for h in handle.as_array().into_iter().flatten() {
+        match h.get("handler").and_then(Value::as_str) {
+            Some("reverse_proxy" | "request_body") => {}
+            Some("subroute") => {
+                for r in h
+                    .get("routes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(inner) = r.get("handle") {
+                        out.extend(unmanaged_handlers(inner));
+                    }
+                }
+            }
+            Some(n) => out.push(n.to_string()),
+            None => {}
+        }
+    }
+    out
 }
 
 fn proxies_mut<'a>(handle: &'a mut Value, out: &mut Vec<&'a mut Value>) {
@@ -905,6 +947,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
+        assert!(e.warnings.is_empty());
         assert_eq!(cfg, sample());
         let mut cfg = caddyfile_style();
         let e = create_route(
@@ -918,6 +961,36 @@ mod tests {
         .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
         assert_eq!(cfg, caddyfile_style());
+    }
+
+    #[test]
+    fn create_warns_about_unmanaged_handlers_on_an_unchanged_route() {
+        let mut cfg = sample();
+        let opts = ProxyOptions::default();
+        let mut route = build_route("x.example.com", &["10.0.0.9:80".into()], &opts);
+        route["handle"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"handler": "headers"}));
+        routes_mut(&mut cfg, "srv0").unwrap().insert(0, route);
+        let before = cfg.clone();
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "x.example.com",
+            &["10.0.0.9:80".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(cfg, before);
+        assert_eq!(
+            e.warnings,
+            vec![
+                "route for x.example.com has additional handlers not managed by route.create: [headers]"
+            ]
+        );
     }
 
     #[test]
