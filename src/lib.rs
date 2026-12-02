@@ -1111,6 +1111,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_adoption_clear_keeps_state_changed_underneath() {
+        use tools::Adoption::*;
+        let mut row = EndpointRow {
+            name: "edge".into(),
+            api_key: String::new(),
+            routes: vec![].into(),
+            enabled: true,
+            persist_ready: Some(true),
+            host_confirmed: Some(true),
+        };
+        assert!(!tools::clear_stale_adoption(&mut row, PersistReady));
+        assert_eq!(tools::Adoption::of(&row), HostConfirmed);
+        assert!(tools::clear_stale_adoption(&mut row, HostConfirmed));
+        assert_eq!(tools::Adoption::of(&row), NotAdopted);
+        row.persist_ready = Some(true);
+        assert!(!tools::clear_stale_adoption(&mut row, NotAdopted));
+        assert_eq!(tools::Adoption::of(&row), PersistReady);
+    }
+
+    #[test]
     fn route_writes_warn_when_live_persist_is_off_even_if_stored_adopted() {
         let fake = Fake::new(persist_false(), 0);
         fake.serve(|| {

@@ -115,15 +115,27 @@ fn reconcile_warning(res: Result<()>) -> Option<String> {
 fn apply_reconcile(name: &str, stored: Adoption, effective: Adoption, dry_run: bool) -> Result<()> {
     if clears_adoption(stored, effective, dry_run) {
         let mut row = endpoint_db::require(name)?;
-        row.persist_ready = None;
-        row.host_confirmed = None;
-        endpoint_db::update(&row)?;
+        if clear_stale_adoption(&mut row, stored) {
+            endpoint_db::update(&row)?;
+        }
     }
     Ok(())
 }
 
 fn clears_adoption(stored: Adoption, effective: Adoption, dry_run: bool) -> bool {
     !dry_run && stored != Adoption::NotAdopted && effective == Adoption::NotAdopted
+}
+
+/// Clears adoption only if the stored row still holds the `adopted` state read
+/// before the write; a caddy.adopt that landed in between keeps its newer state.
+/// Returns whether `row` changed and needs saving.
+pub fn clear_stale_adoption(row: &mut crate::EndpointRow, adopted: Adoption) -> bool {
+    if Adoption::of(row) != adopted || adopted == Adoption::NotAdopted {
+        return false;
+    }
+    row.persist_ready = None;
+    row.host_confirmed = None;
+    true
 }
 
 #[orca_struct(args)]
