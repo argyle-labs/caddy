@@ -18,7 +18,7 @@ One binary registers **two facets** on the `Plugin` builder: a `ServiceBackend`
 - [x] `caddy.config.get` (read) — current config, redacted
 - [x] `caddy.config.export` (read) — current config, redacted, plus the redacted pointers
 - [x] `caddy.config.persist` (admin) — `admin.config.persist` back to `true`
-- [x] `caddy.adopt` (admin) — persist on, one autosave write, endpoint marked `adopted`; returns the unit change for the host (`required_host_change`)
+- [x] `caddy.adopt` (admin) — persist on (no writes when already on), endpoint marked `persist_ready`, `--confirm-host` marks `host_confirmed`; returns the unit change for the host (`required_host_change`)
 - [x] `caddy.route.list` (read) — reverse-proxy routes, including hosts nested in subroutes
 - [x] `caddy.route.set` (admin) — route + TLS coverage in one `If-Match` write
 - [x] `caddy.route.delete` (admin) — remove a host's route; shared routes only lose the host

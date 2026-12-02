@@ -78,7 +78,7 @@ impl ServiceBackend for CaddyBackend {
     }
 }
 
-#[plugin_toolkit::endpoint_resource(plugin = "caddy", skip = "list,detail")]
+#[plugin_toolkit::endpoint_resource(plugin = "caddy", skip = "list,detail,create,update")]
 pub struct CaddyEndpoint {
     pub name: String,
     #[secret]
@@ -1017,6 +1017,51 @@ mod tests {
         assert!(!tools::record_adoption(&mut row, false, false));
         assert!(tools::record_adoption(&mut row, true, false));
         assert_eq!(tools::Adoption::of(&row), HostConfirmed);
+    }
+
+    #[test]
+    fn route_writes_warn_when_live_persist_is_off_even_if_stored_adopted() {
+        let fake = Fake::new(persist_false(), 0);
+        fake.serve(|| {
+            let out = block(tools::create_route(
+                &c(),
+                &create_args("new.scottkey.me", "10.0.0.50:8000"),
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
+            assert!(
+                out.warnings.contains(&tools::NOT_ADOPTED.to_string()),
+                "{:?}",
+                out.warnings
+            );
+        });
+    }
+
+    #[test]
+    fn create_and_update_reject_adoption_fields() {
+        for field in ["persist_ready", "host_confirmed"] {
+            let mut body = json!({"name": "c", "api_key": KEY});
+            body[field] = json!(true);
+            let e = serde_json::from_value::<tools::CreateArgs>(body)
+                .err()
+                .unwrap();
+            assert!(
+                e.to_string().contains(&format!("unknown field `{field}`")),
+                "{e}"
+            );
+            let mut body = json!({"name": "c"});
+            body[field] = json!(true);
+            let e = serde_json::from_value::<tools::UpdateArgs>(body)
+                .err()
+                .unwrap();
+            assert!(
+                e.to_string().contains(&format!("unknown field `{field}`")),
+                "{e}"
+            );
+        }
+        serde_json::from_value::<tools::UpdateArgs>(json!({"name": "c", "enabled": false}))
+            .unwrap();
     }
 
     #[test]

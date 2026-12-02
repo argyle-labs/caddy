@@ -71,6 +71,15 @@ impl Adoption {
         }
     }
 
+    /// Live `admin.config.persist == false` overrides whatever is stored.
+    pub fn effective(self, config: &Value) -> Self {
+        if config.pointer("/admin/config/persist") == Some(&Value::Bool(false)) {
+            Adoption::NotAdopted
+        } else {
+            self
+        }
+    }
+
     pub fn warnings(self) -> Vec<String> {
         match self {
             Adoption::NotAdopted => vec![NOT_ADOPTED.to_string()],
@@ -82,6 +91,23 @@ impl Adoption {
 
 fn adoption(name: &str) -> Result<Adoption> {
     Ok(Adoption::of(&endpoint_db::require(name)?))
+}
+
+/// A stored adoption the live config contradicts (`persist` turned off since)
+/// is cleared so the warning keeps firing until caddy.adopt runs again.
+fn reconcile_adoption(
+    name: &str,
+    adopted: Adoption,
+    dry_run: bool,
+    warnings: &[String],
+) -> Result<()> {
+    if adopted != Adoption::NotAdopted && !dry_run && warnings.iter().any(|w| w == NOT_ADOPTED) {
+        let mut row = endpoint_db::require(name)?;
+        row.persist_ready = None;
+        row.host_confirmed = None;
+        endpoint_db::update(&row)?;
+    }
+    Ok(())
 }
 
 #[orca_struct(args)]
@@ -137,6 +163,100 @@ pub struct DetailOutput {
 async fn caddy_detail(args: EndpointArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
     Ok(DetailOutput {
         endpoint: entry(endpoint_db::require(&args.name)?),
+    })
+}
+
+#[orca_struct(args)]
+#[orca(deny_unknown)]
+pub struct CreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    #[orca(alias = "api_key")]
+    pub api_key: String,
+    /// Reachable path(s), tried in order. Repeatable: `--route kind=url`
+    /// or a JSON object. e.g. `--route lan=http://10.0.0.5:2019`.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[orca(default)]
+    pub routes: Vec<route::Route>,
+}
+
+/// Register a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
+/// is not settable here; only caddy.adopt records it.
+#[orca_tool(domain = "caddy", verb = "create")]
+async fn caddy_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
+    runtime::validate_endpoint_name(&args.name)?;
+    let row = crate::EndpointRow {
+        name: args.name,
+        api_key: args.api_key,
+        persist_ready: None,
+        host_confirmed: None,
+        routes: route::Routes::from(args.routes),
+        enabled: true,
+    };
+    endpoint_db::insert(&row).map_err(|e| runtime::map_insert_conflict(e, PROVIDER, &row.name))?;
+    if let Err(e) = endpoint_db::store_secrets(&row) {
+        endpoint_db::remove(&row.name).ok();
+        return Err(e);
+    }
+    Ok(DetailOutput {
+        endpoint: entry(row),
+    })
+}
+
+#[orca_struct(args)]
+#[orca(deny_unknown)]
+pub struct UpdateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    #[orca(alias = "api_key")]
+    pub api_key: Option<String>,
+    /// Replace the reachable-path set. Repeatable: `--route kind=url`
+    /// or a JSON object. Omit to leave routes unchanged.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[orca(default)]
+    pub routes: Vec<route::Route>,
+    #[arg(long)]
+    pub enabled: Option<bool>,
+}
+
+#[orca_struct]
+pub struct UpdateOutput {
+    pub endpoint: EndpointEntry,
+    pub applied: Vec<String>,
+}
+
+/// Patch a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
+/// is not settable here; only caddy.adopt records it.
+#[orca_tool(domain = "caddy", verb = "update")]
+async fn caddy_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
+    runtime::validate_endpoint_name(&args.name)?;
+    let mut row = endpoint_db::get(&args.name)?
+        .ok_or_else(|| runtime::missing_row_error(PROVIDER, &args.name))?;
+    let mut applied = Vec::new();
+    if let Some(v) = args.api_key {
+        row.api_key = v;
+        applied.push("api_key".to_string());
+    }
+    if !args.routes.is_empty() {
+        row.routes = route::Routes::from(args.routes);
+        applied.push("routes".to_string());
+    }
+    if let Some(v) = args.enabled {
+        row.enabled = v;
+        applied.push("enabled".to_string());
+    }
+    if applied.is_empty() {
+        bail!("no fields to update; pass at least one flag");
+    }
+    if !endpoint_db::update(&row)? {
+        bail!("update reported no row change for `{}`", row.name);
+    }
+    endpoint_db::store_secrets(&row)?;
+    Ok(UpdateOutput {
+        endpoint: entry(row),
+        applied,
     })
 }
 
@@ -405,7 +525,7 @@ pub async fn set_route(
         let mut changes = tls_changes;
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
-        warnings.extend(adopted.warnings());
+        warnings.extend(adopted.effective(cfg).warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
@@ -448,7 +568,10 @@ pub async fn set_route(
 )]
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
-    set_route(&c, &args, ctx.dry_run(), adoption(&args.name)?).await
+    let adopted = adoption(&args.name)?;
+    let report = set_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    Ok(report)
 }
 
 #[orca_struct(args)]
@@ -520,7 +643,7 @@ pub async fn create_route(
         let mut changes = tls_changes;
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
-        warnings.extend(adopted.warnings());
+        warnings.extend(adopted.effective(cfg).warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
@@ -561,7 +684,10 @@ pub async fn create_route(
 )]
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
-    create_route(&c, &args, ctx.dry_run(), adoption(&args.name)?).await
+    let adopted = adoption(&args.name)?;
+    let report = create_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    Ok(report)
 }
 
 #[orca_struct(args)]
@@ -633,7 +759,7 @@ pub async fn delete_route(
                     action: RouteAction::Unchanged,
                     index: None,
                     changes: vec![],
-                    warnings: [config_warnings(cfg), adopted.warnings()].concat(),
+                    warnings: [config_warnings(cfg), adopted.effective(cfg).warnings()].concat(),
                 },
                 changes: vec![],
             });
@@ -648,7 +774,7 @@ pub async fn delete_route(
                 action: edit.action,
                 index: Some(edit.index),
                 changes: edit.changes.clone(),
-                warnings: [config_warnings(cfg), adopted.warnings()].concat(),
+                warnings: [config_warnings(cfg), adopted.effective(cfg).warnings()].concat(),
             },
             changes: edit.changes,
         })
@@ -672,7 +798,10 @@ pub async fn delete_route(
 )]
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
     let c = connect(&args.name).await?;
-    delete_route(&c, &args, ctx.dry_run(), adoption(&args.name)?).await
+    let adopted = adoption(&args.name)?;
+    let report = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    Ok(report)
 }
 
 #[orca_struct(args)]
