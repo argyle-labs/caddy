@@ -1000,13 +1000,14 @@ pub fn required_host_change() -> UnitChange {
     UnitChange {
         unit: "caddy.service".to_string(),
         drop_in: ADOPT_DROP_IN.to_string(),
-        exec_start: "caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
+        exec_start: "/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
             .to_string(),
         exec_reload: None,
         autosave_path: AUTOSAVE.to_string(),
         preconditions: vec![
             format!("autosave file exists and is non-empty at {AUTOSAVE}"),
             "EnvironmentFile still provides CF_API_TOKEN".to_string(),
+            format!("caddy validate --config {AUTOSAVE} passes"),
         ],
         reason: "start from the autosave so admin-API changes survive restarts and reloads; \
                  the Caddyfile stays as the fallback when the autosave is missing and may be \
@@ -1219,6 +1220,18 @@ mod tests {
         }
         let e = normalize_host("bücher.example").unwrap_err().to_string();
         assert!(e.contains("punycode"), "{e}");
+    }
+
+    #[test]
+    fn required_host_change_uses_absolute_binary_and_validates_autosave() {
+        let c = required_host_change();
+        assert_eq!(
+            c.exec_start,
+            "/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
+        );
+        assert!(c
+            .preconditions
+            .contains(&format!("caddy validate --config {AUTOSAVE} passes")));
     }
 
     #[test]
