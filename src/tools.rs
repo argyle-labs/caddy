@@ -825,11 +825,17 @@ pub struct TlsEnsureReport {
     pub warnings: Vec<String>,
 }
 
-pub async fn ensure_tls(c: &Caddy, host: &str, dry_run: bool) -> Result<TlsEnsureReport> {
+pub async fn ensure_tls(
+    c: &Caddy,
+    host: &str,
+    dry_run: bool,
+    adopted: Adoption,
+) -> Result<TlsEnsureReport> {
     let host = normalize_host(host)?;
     let planned = commit(c, dry_run, |cfg| {
         let (tls, changes) = tls::apply(cfg, &host, true);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(adopted.effective(cfg).warnings());
         warnings.extend(tls.warnings.iter().cloned());
         Ok(Planned {
             out: TlsEnsureReport {
@@ -860,7 +866,11 @@ pub async fn ensure_tls(c: &Caddy, host: &str, dry_run: bool) -> Result<TlsEnsur
     dry_run_aware = true
 )]
 async fn caddy_tls_ensure(args: TlsEnsureArgs, ctx: &ToolCtx) -> Result<TlsEnsureReport> {
-    ensure_tls(&connect(&args.name).await?, &args.host, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    let adopted = adoption(&args.name)?;
+    let report = ensure_tls(&c, &args.host, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    Ok(report)
 }
 
 #[orca_struct]
