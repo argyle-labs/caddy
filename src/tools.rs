@@ -408,7 +408,8 @@ pub struct RouteCreateArgs {
     /// Registered caddy endpoint name.
     #[arg(long)]
     pub name: String,
-    /// Hostname to route, e.g. `service.example.com`.
+    /// Hostname to route, e.g. `service.example.com`. ASCII only (punycode for
+    /// internationalized names); `*.example.com` matches exactly one label.
     #[arg(long)]
     pub host: String,
     /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
