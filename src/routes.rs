@@ -576,20 +576,27 @@ fn other_hosts(route: &Value, host: &str) -> Vec<String> {
 }
 
 fn shadows(route: &Value, host: &str) -> bool {
+    if route.get("terminal").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
     let matchers = route
         .get("match")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     matchers.is_empty()
-        || matchers
-            .iter()
-            .any(|m| match m.get("host").and_then(Value::as_array) {
-                None => true,
-                Some(hosts) => hosts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|p| host_matches(p, host)),
+        || matchers.iter().any(|m| {
+            m.as_object().is_some_and(|o| {
+                o.len() == 1
+                    && o.get("host")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hosts| {
+                            hosts
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|p| host_matches(p, host))
+                        })
             })
+        })
 }
 
 fn join_or_none(names: &[String]) -> String {
@@ -746,9 +753,42 @@ mod tests {
         cfg["apps"]["http"]["servers"]["srv0"]["routes"]
             .as_array_mut()
             .unwrap()
-            .insert(1, json!({"handle": [{"handler": "file_server"}]}));
+            .insert(
+                1,
+                json!({"handle": [{"handler": "file_server"}], "terminal": true}),
+            );
         let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
         assert_eq!(e.index, 1);
+    }
+
+    #[test]
+    fn non_terminal_middleware_and_guarded_routes_stay_ahead() {
+        let mut cfg = caddyfile_style();
+        let rs = cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap();
+        rs.insert(0, json!({"handle": [{"handler": "headers"}]}));
+        rs.insert(
+            1,
+            json!({
+                "match": [{"remote_ip": {"ranges": ["10.0.0.0/8"]}}],
+                "handle": [{"handler": "static_response", "status_code": 403}],
+                "terminal": true
+            }),
+        );
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "orca.scottkey.me",
+            &["10.0.0.6:12000".into()],
+        )
+        .unwrap();
+        assert_eq!(e.index, 4);
+        let rs = routes(&cfg);
+        assert_eq!(rs[0]["handle"][0]["handler"], "headers");
+        assert!(rs[1]["match"][0].get("remote_ip").is_some());
+        assert_eq!(route_hosts(&rs[4]), vec!["orca.scottkey.me"]);
+        assert_eq!(route_hosts(&rs[5]), vec!["*.scottkey.me"]);
     }
 
     #[test]
