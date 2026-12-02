@@ -88,6 +88,7 @@ orca caddy.tls.ensure    --name edge --host cert-only.example.com
 orca caddy.config.get    --name edge
 orca caddy.config.export --name edge
 orca caddy.config.persist --name edge
+orca caddy.adopt         --name edge
 orca caddy.reload        --name edge
 ```
 
@@ -107,6 +108,7 @@ Every write is planned from one `GET /config/` snapshot and applied as one `PATC
 | `caddy.route.delete` | admin | `GET /config/`, `PATCH /config/apps` |
 | `caddy.tls.ensure` | admin | `GET /config/`, `PATCH /config/apps` |
 | `caddy.config.persist` | admin | `GET /config/`, `PATCH /config/admin` |
+| `caddy.adopt` | admin | `GET /config/`, then `PATCH /config/admin` if `persist` is `false`, else `POST /config/` with the same body, `Cache-Control: must-revalidate` and `If-Match`; sets the endpoint's `adopted` flag |
 | `caddy.reload` | admin | `GET /config/`, then `POST /config/` with the same body, `Cache-Control: must-revalidate` and `If-Match` |
 
 API references: [`GET/PUT/PATCH /config/[path]`](https://caddyserver.com/docs/api#get-configpath), [`GET /reverse_proxy/upstreams`](https://caddyserver.com/docs/api#get-reverse-proxyupstreams), [TLS automation policies](https://caddyserver.com/docs/json/apps/tls/automation/policies/), [`apps.tls.certificates.automate`](https://caddyserver.com/docs/json/apps/tls/certificates/automate/), [`admin.config.persist`](https://caddyserver.com/docs/json/admin/config/persist/).
@@ -192,6 +194,7 @@ curl -fsS http://localhost:2019/config/ >/dev/null && orca caddy.status --name <
 - The `ExecStart` override drops `--environ`, which prints the whole environment (including `CF_API_TOKEN`) to the journal at startup. Placeholders such as `{env.CF_API_TOKEN}` survive `adapt` and still resolve from the `EnvironmentFile` (mode `0600`, owned by root).
 - The autosave path follows the service user's home; check it with `systemctl show caddy-api -p User` and `caddy environ` run as that user.
 - **Docker:** set the container command to `caddy run --resume`, keep `/config` (which holds `caddy/autosave.json`) and `/data` on volumes, and pass `CF_API_TOKEN` through `environment:`/an env file. Seed it once with the same `caddy adapt` + `POST /load`, and check `docker exec caddy test -s /config/caddy/autosave.json` before relying on restarts. Rollback is restoring the previous command and Caddyfile mount.
+- `caddy.adopt` does the admin-API half: it makes sure `admin.config.persist` is on, has Caddy write `autosave.json`, and sets `adopted` on the endpoint. It returns the unit change (`ExecStart=caddy run --environ --resume`, no `ExecReload`, archive `/etc/caddy/Caddyfile`) as `required_host_change` for the host's service manager. The admin API exposes no signal for how Caddy was started, so `caddy.route.set`, `caddy.route.create` and `caddy.route.delete` warn whenever the endpoint's `adopted` flag is unset.
 - After the switch, do not run `caddy reload --config Caddyfile`. `caddy.config.persist` turns `admin.config.persist` back on if it was set to `false`.
 
 ### Reaching the admin API

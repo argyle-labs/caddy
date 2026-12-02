@@ -41,7 +41,23 @@ fn entry(row: crate::EndpointRow) -> EndpointEntry {
         name: row.name,
         routes: row.routes,
         enabled: row.enabled,
+        adopted: row.adopted,
     }
+}
+
+pub const NOT_ADOPTED: &str = "this Caddy is not adopted: a restart or `caddy reload` of its \
+     Caddyfile discards admin-API changes; run caddy.adopt and apply its required_host_change";
+
+fn adoption_warnings(adopted: bool) -> Vec<String> {
+    if adopted {
+        vec![]
+    } else {
+        vec![NOT_ADOPTED.to_string()]
+    }
+}
+
+fn is_adopted(name: &str) -> Result<bool> {
+    Ok(endpoint_db::require(name)?.adopted == Some(true))
 }
 
 #[orca_struct(args)]
@@ -333,7 +349,12 @@ pub struct RouteSetReport {
     pub warnings: Vec<String>,
 }
 
-pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<RouteSetReport> {
+pub async fn set_route(
+    c: &Caddy,
+    args: &RouteSetArgs,
+    dry_run: bool,
+    adopted: bool,
+) -> Result<RouteSetReport> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
     if upstreams.is_empty() {
@@ -360,6 +381,7 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
         let mut changes = tls_changes;
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(adoption_warnings(adopted));
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
@@ -401,7 +423,8 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
     dry_run_aware = true
 )]
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
-    set_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    set_route(&c, &args, ctx.dry_run(), is_adopted(&args.name)?).await
 }
 
 #[orca_struct(args)]
@@ -438,6 +461,7 @@ pub async fn create_route(
     c: &Caddy,
     args: &RouteCreateArgs,
     dry_run: bool,
+    adopted: bool,
 ) -> Result<RouteSetReport> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
@@ -472,6 +496,7 @@ pub async fn create_route(
         let mut changes = tls_changes;
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(adoption_warnings(adopted));
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
@@ -511,7 +536,8 @@ pub async fn create_route(
     dry_run_aware = true
 )]
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
-    create_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    create_route(&c, &args, ctx.dry_run(), is_adopted(&args.name)?).await
 }
 
 #[orca_struct(args)]
@@ -548,6 +574,7 @@ pub async fn delete_route(
     c: &Caddy,
     args: &RouteDeleteArgs,
     dry_run: bool,
+    adopted: bool,
 ) -> Result<RouteDeleteReport> {
     let host = normalize_host(&args.host)?;
     let base_url = c.base_url().to_string();
@@ -582,7 +609,7 @@ pub async fn delete_route(
                     action: RouteAction::Unchanged,
                     index: None,
                     changes: vec![],
-                    warnings: config_warnings(cfg),
+                    warnings: [config_warnings(cfg), adoption_warnings(adopted)].concat(),
                 },
                 changes: vec![],
             });
@@ -597,7 +624,7 @@ pub async fn delete_route(
                 action: edit.action,
                 index: Some(edit.index),
                 changes: edit.changes.clone(),
-                warnings: config_warnings(cfg),
+                warnings: [config_warnings(cfg), adoption_warnings(adopted)].concat(),
             },
             changes: edit.changes,
         })
@@ -620,7 +647,8 @@ pub async fn delete_route(
     dry_run_aware = true
 )]
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
-    delete_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    delete_route(&c, &args, ctx.dry_run(), is_adopted(&args.name)?).await
 }
 
 #[orca_struct(args)]
@@ -744,7 +772,7 @@ pub struct ReloadReport {
     pub status: Status,
 }
 
-pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
+async fn rewrite(c: &Caddy, dry_run: bool) -> Result<Value> {
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -756,12 +784,118 @@ pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
                 Err(e) => return Err(e),
             }
         }
-        return Ok(ReloadReport {
-            dry_run,
-            reloaded: !dry_run,
-            status: status(c, &snap.config).await,
-        });
+        return Ok(snap.config);
     }
+}
+
+pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
+    let config = rewrite(c, dry_run).await?;
+    Ok(ReloadReport {
+        dry_run,
+        reloaded: !dry_run,
+        status: status(c, &config).await,
+    })
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    plugin_toolkit::serde::Serialize,
+    plugin_toolkit::serde::Deserialize,
+    plugin_toolkit::schemars::JsonSchema,
+)]
+#[serde(crate = "plugin_toolkit::serde")]
+#[schemars(crate = "plugin_toolkit::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptAction {
+    Unchanged,
+    Adopted,
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitChange {
+    pub unit: String,
+    pub exec_start: String,
+    /// `None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes.
+    pub exec_reload: Option<String>,
+    /// Files to move aside so nothing loads them again.
+    pub archive: Vec<String>,
+    pub reason: String,
+}
+
+pub fn required_host_change() -> UnitChange {
+    UnitChange {
+        unit: "caddy.service".to_string(),
+        exec_start: "caddy run --environ --resume".to_string(),
+        exec_reload: None,
+        archive: vec!["/etc/caddy/Caddyfile".to_string()],
+        reason: "start from the autosave so admin-API changes survive restarts and reloads"
+            .to_string(),
+    }
+}
+
+#[orca_struct]
+#[derive(Debug, Clone)]
+pub struct AdoptReport {
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub action: AdoptAction,
+    pub persist: bool,
+    pub autosave: String,
+    pub changes: Vec<Change>,
+    pub required_host_change: UnitChange,
+    pub warnings: Vec<String>,
+}
+
+pub const AUTOSAVE: &str = "caddy default autosave location";
+
+pub async fn adopt(c: &Caddy, adopted: bool, dry_run: bool) -> Result<AdoptReport> {
+    let p = persist(c, dry_run).await?;
+    if !p.changed && !adopted {
+        rewrite(c, dry_run).await?;
+    }
+    Ok(AdoptReport {
+        dry_run,
+        action: if p.changed || !adopted {
+            AdoptAction::Adopted
+        } else {
+            AdoptAction::Unchanged
+        },
+        persist: !(dry_run && p.changed),
+        autosave: AUTOSAVE.to_string(),
+        changes: p.changes,
+        required_host_change: required_host_change(),
+        warnings: p.warnings,
+    })
+}
+
+/// Make the admin API this Caddy's source of truth: turn `admin.config.persist`
+/// back on if it is `false` (`PATCH /config/admin`), otherwise force one
+/// unchanged `POST /config/` so Caddy writes `autosave.json`, then mark the
+/// endpoint adopted. The unit change that makes Caddy start from the autosave
+/// is returned as `required_host_change` for the host's service manager to
+/// apply. `dryRun` reads and plans without writing.
+#[orca_tool(
+    domain = "caddy",
+    verb = "adopt",
+    role = "admin",
+    execute_gated = false,
+    dry_run_aware = true
+)]
+async fn caddy_adopt(args: EndpointArgs, ctx: &ToolCtx) -> Result<AdoptReport> {
+    let c = connect(&args.name).await?;
+    let mut row = endpoint_db::require(&args.name)?;
+    let adopted = row.adopted == Some(true);
+    let report = adopt(&c, adopted, ctx.dry_run()).await?;
+    if !report.dry_run && !adopted {
+        row.adopted = Some(true);
+        endpoint_db::update(&row)?;
+    }
+    Ok(report)
 }
 
 /// Reload the running config unchanged: `GET /config/`, then `POST /config/`
@@ -791,7 +925,8 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 mod tests {
     use super::*;
 
-    const WRITES: [&str; 6] = [
+    const WRITES: [&str; 7] = [
+        "caddy.adopt",
         "caddy.reload",
         "caddy.route.create",
         "caddy.route.set",
@@ -815,7 +950,7 @@ mod tests {
         let e = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(create_route(&c, &args, true))
+            .block_on(create_route(&c, &args, true, true))
             .unwrap_err()
             .to_string();
         assert!(e.contains("max_body_bytes"), "{e}");
