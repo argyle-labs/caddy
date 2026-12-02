@@ -637,14 +637,33 @@ fn other_hosts(route: &Value, host: &str) -> Vec<String> {
         .collect()
 }
 
+fn writes_response(route: &Value) -> bool {
+    route
+        .get("handle")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|h| match h.get("handler").and_then(Value::as_str) {
+            Some("reverse_proxy" | "static_response" | "file_server") => true,
+            Some("subroute") => h
+                .get("routes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(writes_response),
+            _ => false,
+        })
+}
+
 fn shadows(route: &Value, host: &str) -> bool {
-    if route.get("terminal").and_then(Value::as_bool) != Some(true) {
-        return false;
-    }
     let matchers = route
         .get("match")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    // A matcher-less route that writes a response ends the chain for every host even without `terminal`.
+    if route.get("terminal").and_then(Value::as_bool) != Some(true) {
+        return matchers.is_empty() && writes_response(route);
+    }
     matchers.is_empty()
         || matchers.iter().any(|m| {
             m.as_object().is_some_and(|o| {
@@ -929,6 +948,23 @@ pub(crate) mod tests {
         assert!(rs[1]["match"][0].get("remote_ip").is_some());
         assert_eq!(route_hosts(&rs[4]), vec!["orca.scottkey.me"]);
         assert_eq!(route_hosts(&rs[5]), vec!["*.scottkey.me"]);
+    }
+
+    #[test]
+    fn non_terminal_matcherless_proxy_catch_all_shadows() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"handle": [{"handler": "subroute", "routes": [
+                    {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
+                ]}]}),
+            );
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
     }
 
     #[test]
