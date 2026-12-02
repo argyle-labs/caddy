@@ -164,19 +164,22 @@ A route's host gets a certificate through automatic HTTPS. `caddy.tls.ensure` is
 
 ### Running from JSON so admin-API changes survive restarts
 
-Admin-API changes apply live, and Caddy autosaves the active config to `autosave.json` in its [config directory](https://caddyserver.com/docs/conventions#configuration-directory) (`admin.config.persist`, default `true`). A Caddy started with `--config Caddyfile` ignores that file and reloads the Caddyfile on every restart or `caddy reload`, discarding everything orca wrote. Convert once, on the Caddy host (systemd, Debian package):
+Admin-API changes apply live, and Caddy autosaves the active config to `autosave.json` in its [config directory](https://caddyserver.com/docs/conventions#configuration-directory) (`admin.config.persist`, default `true`). A Caddy started with `--config Caddyfile` ignores that file and reloads the Caddyfile on every restart or `caddy reload`, discarding everything orca wrote. With persist on, a Caddyfile-run Caddy already autosaves every change, so switching only needs the unit to resume from that file. Convert once (systemd, Debian package):
 
 ```sh
-# 1. Back up, then render the Caddyfile to JSON and check it.
-cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.pre-json
-caddy adapt --config /etc/caddy/Caddyfile --pretty > /etc/caddy/caddy.json
-caddy validate --config /etc/caddy/caddy.json
+# 1. On any orca client: make sure persist is on and record persist_ready.
+orca caddy.adopt --name <endpoint>
+```
 
-# 2. Load it through the admin API, then confirm the autosave exists and matches.
-curl -fsS -X POST -H 'Content-Type: application/json' \
-  --data-binary @/etc/caddy/caddy.json http://localhost:2019/load
+Then on the Caddy host, as root, run the whole block as one script so a failed check stops before the drop-in is written:
+
+```sh
+#!/bin/sh
+set -eu
+# 2. Confirm the autosave exists, is non-empty and validates with the service's environment.
 AUTOSAVE=/var/lib/caddy/.config/caddy/autosave.json
-test -s "$AUTOSAVE" && caddy validate --config "$AUTOSAVE"
+test -s "$AUTOSAVE"
+runuser -u caddy -- sh -c 'set -a; . /etc/caddy/caddy.env; exec caddy validate --config "$1"' sh "$AUTOSAVE"
 
 # 3. Run from the autosave, without --environ, via a drop-in (the packaged unit file and the Caddyfile stay untouched).
 mkdir -p /etc/systemd/system/caddy.service.d
@@ -186,17 +189,23 @@ ExecStart=
 ExecStart=/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile
 ExecReload=
 UNIT
-systemctl daemon-reload && systemctl restart caddy
-curl -fsS http://localhost:2019/config/ >/dev/null && orca caddy.status --name <endpoint>
+systemctl daemon-reload
+systemctl restart caddy
+curl -fsS http://localhost:2019/config/ >/dev/null
+```
+
+```sh
+# 4. On any orca client, once the host is running from the autosave.
+orca caddy.status --name <endpoint>
 orca caddy.adopt --name <endpoint> --confirm-host
 ```
 
 - **Rollback:** `rm /etc/systemd/system/caddy.service.d/orca-adopt.conf && systemctl daemon-reload && systemctl restart caddy` brings back the packaged Caddyfile service (the Caddyfile was never moved). Anything orca wrote since the switch is then gone; record it first with `orca caddy.route.list` if you need to re-apply it.
 - The drop-in survives package upgrades that replace `caddy.service`, and the unit keeps its packaged `User=caddy` and `EnvironmentFile=/etc/caddy/caddy.env`.
-- [`caddy adapt`](https://caddyserver.com/docs/command-line#caddy-adapt) and [`caddy validate`](https://caddyserver.com/docs/command-line#caddy-validate) do not touch the running server. [`caddy run --resume`](https://caddyserver.com/docs/command-line#caddy-run) starts from the last autosave. Drop-in overrides are described in [Linux service](https://caddyserver.com/docs/running#linux-service).
-- The `ExecStart` override drops `--environ`, which prints the whole environment (including `CF_API_TOKEN`) to the journal at startup. Placeholders such as `{env.CF_API_TOKEN}` survive `adapt` and still resolve from the `EnvironmentFile` (mode `0600`, owned by root).
+- [`caddy validate`](https://caddyserver.com/docs/command-line#caddy-validate) does not touch the running server; it needs `CF_API_TOKEN` in its environment for DNS-01 modules to provision, hence the `EnvironmentFile` load. [`caddy run --resume`](https://caddyserver.com/docs/command-line#caddy-run) starts from the last autosave. Drop-in overrides are described in [Linux service](https://caddyserver.com/docs/running#linux-service).
+- The `ExecStart` override drops `--environ`, which prints the whole environment (including `CF_API_TOKEN`) to the journal at startup. The autosave keeps runtime placeholders such as `{env.CF_API_TOKEN}`, which still resolve from the `EnvironmentFile` (mode `0600`, owned by root).
 - The autosave path follows the service user's home; check it with `systemctl show caddy -p User` and `caddy environ` run as that user.
-- **Docker:** set the container command to `caddy run --resume`, keep `/config` (which holds `caddy/autosave.json`) and `/data` on volumes, and pass `CF_API_TOKEN` through `environment:`/an env file. Seed it once with the same `caddy adapt` + `POST /load`, and check `docker exec caddy test -s /config/caddy/autosave.json` before relying on restarts. Rollback is restoring the previous command and Caddyfile mount.
+- **Docker:** set the container command to `caddy run --resume`, keep `/config` (which holds `caddy/autosave.json`) and `/data` on volumes, and pass `CF_API_TOKEN` through `environment:`/an env file. Run `orca caddy.adopt --name <endpoint>` first, then check `docker exec caddy test -s /config/caddy/autosave.json` before relying on restarts. Rollback is restoring the previous command and Caddyfile mount.
 - `caddy.adopt` does the admin-API half: it turns `admin.config.persist` back on if it is `false` (making no writes when it is already on) and sets `persist_ready` on the endpoint; `--confirm-host` also sets `host_confirmed` once step 3 is applied. Neither field can be set through `caddy.create` or `caddy.update`. The report gives `persist_before` (read from the `GET /config/` snapshot) and `persist_after` (true after a real write, unchanged under `dryRun`). It returns the unit change (`ExecStart=caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile`, no `ExecReload`) as `required_host_change`, with the drop-in path (`drop_in`), `rollback` (remove the drop-in, then daemon-reload and restart; `restore` is empty because nothing is archived), `autosave_path` (`/var/lib/caddy/.config/caddy/autosave.json`) and `preconditions` (autosave present and non-empty, `EnvironmentFile` still supplies `CF_API_TOKEN`) for the unit seam to check first. The autosave wins when present; the Caddyfile is kept as the fallback so a missing autosave never starts Caddy empty, though it may be stale. The admin API exposes no signal for how Caddy was started, so `caddy.route.set`, `caddy.route.create` and `caddy.route.delete` warn that the endpoint is not adopted when `persist_ready` is unset, and warn that a host Caddyfile reload discards API routes until `host_confirmed` is set. When the live config has `admin.config.persist` set to `false`, route writes treat the endpoint as not adopted and, outside `dryRun`, clear both stored fields.
 - After the switch, do not run `caddy reload --config Caddyfile`. `caddy.config.persist` turns `admin.config.persist` back on if it was set to `false`.
 
