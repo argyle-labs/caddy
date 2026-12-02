@@ -232,12 +232,7 @@ fn has_inner_matchers(handle: &Value) -> bool {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .any(|r| {
-                r.get("match")
-                    .and_then(Value::as_array)
-                    .is_some_and(|m| !m.is_empty())
-                    || r.get("handle").is_some_and(has_inner_matchers)
-            })
+            .any(|r| has_matchers(r) || r.get("handle").is_some_and(has_inner_matchers))
     })
 }
 
@@ -667,7 +662,7 @@ fn writes_response(route: &Value, conditional: bool) -> bool {
         .into_iter()
         .flatten()
         .any(|h| match h.get("handler").and_then(Value::as_str) {
-            Some("reverse_proxy" | "static_response" | "file_server") => true,
+            Some("reverse_proxy" | "static_response" | "file_server" | "error") => true,
             Some("subroute") => h
                 .get("routes")
                 .and_then(Value::as_array)
@@ -1029,6 +1024,21 @@ pub(crate) mod tests {
             e.warnings,
             vec!["route 0 conditionally handles all hosts; new route placed after it"]
         );
+    }
+
+    #[test]
+    fn non_terminal_matcherless_error_route_shadows() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"handle": [{"handler": "error", "status_code": 503}]}),
+            );
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
     }
 
     #[test]
