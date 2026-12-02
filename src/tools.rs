@@ -103,11 +103,23 @@ fn reconcile_adoption(
 ) -> Result<()> {
     if adopted != Adoption::NotAdopted && !dry_run && warnings.iter().any(|w| w == NOT_ADOPTED) {
         let mut row = endpoint_db::require(name)?;
-        row.persist_ready = None;
-        row.host_confirmed = None;
-        endpoint_db::update(&row)?;
+        if clear_stale_adoption(&mut row, adopted) {
+            endpoint_db::update(&row)?;
+        }
     }
     Ok(())
+}
+
+/// Clears adoption only if the stored row still holds the `adopted` state read
+/// before the write; a caddy.adopt that landed in between keeps its newer state.
+/// Returns whether `row` changed and needs saving.
+pub fn clear_stale_adoption(row: &mut crate::EndpointRow, adopted: Adoption) -> bool {
+    if Adoption::of(row) != adopted || adopted == Adoption::NotAdopted {
+        return false;
+    }
+    row.persist_ready = None;
+    row.host_confirmed = None;
+    true
 }
 
 #[orca_struct(args)]
