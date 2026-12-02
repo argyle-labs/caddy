@@ -416,7 +416,7 @@ pub struct RouteCreateArgs {
     /// Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
     pub upstream: Vec<String>,
-    /// Http server to edit; defaults to the one listening on :443.
+    /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
     pub server: Option<String>,
     /// Flush responses immediately (`flush_interval: -1`), for SSE and other
@@ -521,7 +521,7 @@ pub struct RouteDeleteArgs {
     /// Hostname whose reverse-proxy route to remove.
     #[arg(long)]
     pub host: String,
-    /// Http server to edit; defaults to the one listening on :443.
+    /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
     pub server: Option<String>,
     /// Succeed without changes when no route exists for the host.

@@ -131,6 +131,7 @@ pub fn choose_server(config: &Value, requested: Option<&str>) -> Result<String> 
     }
 }
 
+/// Server to edit: `requested`, else the one listening on :443, else the sole server.
 pub fn https_server(config: &Value, requested: Option<&str>) -> Result<String> {
     if requested.is_some() {
         return choose_server(config, requested);
@@ -1090,6 +1091,12 @@ pub(crate) mod tests {
         assert_eq!(https_server(&cfg, None).unwrap(), "srv1");
         assert!(listens_on_443("tcp/[::1]:440-450"));
         assert!(!listens_on_443("localhost"));
+    }
+
+    #[test]
+    fn https_server_falls_back_to_the_sole_non_443_server() {
+        let cfg = json!({"apps": {"http": {"servers": {"srv0": {"listen": [":8080"]}}}}});
+        assert_eq!(https_server(&cfg, None).unwrap(), "srv0");
     }
 
     #[test]
