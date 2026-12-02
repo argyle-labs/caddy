@@ -361,6 +361,7 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
         warnings.extend(tls.warnings.iter().cloned());
+        warnings.extend(edit.warnings);
         Ok(Planned {
             out: RouteSetReport {
                 dry_run,
