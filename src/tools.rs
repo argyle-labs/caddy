@@ -830,7 +830,7 @@ pub struct UnitChange {
 pub fn required_host_change() -> UnitChange {
     UnitChange {
         unit: "caddy.service".to_string(),
-        exec_start: "caddy run --environ --resume".to_string(),
+        exec_start: "caddy run --resume".to_string(),
         exec_reload: None,
         archive: vec!["/etc/caddy/Caddyfile".to_string()],
         reason: "start from the autosave so admin-API changes survive restarts and reloads"
