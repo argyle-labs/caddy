@@ -805,7 +805,7 @@ mod tests {
         let calls = fake.serve(|| {
             let r = block(tools::adopt(&c(), false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Adopted);
-            assert!(r.persist && !r.dry_run);
+            assert!(!r.persist_before && r.persist_after && !r.dry_run);
             assert_eq!(r.changes.len(), 1);
             assert_eq!(r.autosave, tools::AUTOSAVE);
             assert_eq!(r.required_host_change, tools::required_host_change());
@@ -825,7 +825,7 @@ mod tests {
         let calls = fake.serve(|| {
             let r = block(tools::adopt(&c(), false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Adopted);
-            assert!(r.persist && r.changes.is_empty());
+            assert!(r.persist_before && r.persist_after && r.changes.is_empty());
         });
         let w = writes(&calls);
         assert_eq!(w.len(), 1, "{calls:?}");
@@ -843,7 +843,7 @@ mod tests {
         let calls = fake.serve(|| {
             let r = block(tools::adopt(&c(), true, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Unchanged);
-            assert!(r.persist && r.changes.is_empty());
+            assert!(r.persist_before && r.persist_after && r.changes.is_empty());
         });
         assert!(writes(&calls).is_empty(), "{calls:?}");
     }
@@ -856,7 +856,8 @@ mod tests {
                 let r = block(tools::adopt(&c(), false, true)).unwrap();
                 assert!(r.dry_run);
                 assert_eq!(r.action, tools::AdoptAction::Adopted);
-                assert_eq!(r.persist, cfg == live());
+                assert_eq!(r.persist_before, cfg == live());
+                assert_eq!(r.persist_after, r.persist_before);
             });
             assert!(writes(&calls).is_empty(), "{calls:?}");
             assert_eq!(fake.config(), cfg);

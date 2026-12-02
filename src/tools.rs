@@ -844,7 +844,10 @@ pub struct AdoptReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
     pub action: AdoptAction,
-    pub persist: bool,
+    /// `admin.config.persist` in the `GET /config/` snapshot (unset means true).
+    pub persist_before: bool,
+    /// `admin.config.persist` after this call: `persist_before` when `dryRun`, else true.
+    pub persist_after: bool,
     pub autosave: String,
     pub changes: Vec<Change>,
     pub required_host_change: UnitChange,
@@ -865,7 +868,8 @@ pub async fn adopt(c: &Caddy, adopted: bool, dry_run: bool) -> Result<AdoptRepor
         } else {
             AdoptAction::Unchanged
         },
-        persist: !(dry_run && p.changed),
+        persist_before: !p.changed,
+        persist_after: !dry_run || !p.changed,
         autosave: AUTOSAVE.to_string(),
         changes: p.changes,
         required_host_change: required_host_change(),
