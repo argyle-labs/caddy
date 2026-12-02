@@ -204,6 +204,40 @@ fn route_options(route: &Value) -> Option<ProxyOptions> {
     })
 }
 
+// True when build_route can reproduce the handle tree, so replacing it drops nothing.
+fn rebuildable(route: &Value) -> bool {
+    let Some(mut handle) = route.get("handle").and_then(Value::as_array) else {
+        return false;
+    };
+    if let [sub] = handle.as_slice() {
+        if sub.get("handler").and_then(Value::as_str) == Some("subroute") {
+            let Some([inner]) = sub
+                .get("routes")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+            else {
+                return false;
+            };
+            if inner.get("match").is_some() {
+                return false;
+            }
+            let Some(h) = inner.get("handle").and_then(Value::as_array) else {
+                return false;
+            };
+            handle = h;
+        }
+    }
+    let name = |h: &Value| h.get("handler").and_then(Value::as_str).map(str::to_owned);
+    match handle.as_slice() {
+        [p] => name(p).as_deref() == Some("reverse_proxy"),
+        [b, p] => {
+            name(b).as_deref() == Some("request_body")
+                && name(p).as_deref() == Some("reverse_proxy")
+        }
+        _ => false,
+    }
+}
+
 pub fn create_route(
     config: &mut Value,
     server: &str,
@@ -238,6 +272,9 @@ pub fn create_route(
                 "the route for {host} also serves {}; split it before replacing",
                 others.join(", ")
             );
+        }
+        if !rebuildable(&before) {
+            bail!("route for {host} has extra handlers/matchers; edit it by hand");
         }
         routes[i] = route.clone();
         return Ok(RouteEdit {
@@ -955,5 +992,129 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    fn subroute_site(host: &str, inner: Value) -> Value {
+        json!({
+            "apps": { "http": { "servers": {
+                "srv0": { "listen": [":443"], "routes": [
+                    {
+                        "match": [{ "host": [host] }],
+                        "handle": [{ "handler": "subroute", "routes": inner }],
+                        "terminal": true
+                    }
+                ]}
+            }}}
+        })
+    }
+
+    fn replace(cfg: &mut Value, host: &str) -> Result<RouteEdit> {
+        create_route(
+            cfg,
+            "srv0",
+            host,
+            &["10.0.0.99:80".into()],
+            &ProxyOptions::default(),
+            true,
+        )
+    }
+
+    #[test]
+    fn replace_refuses_routes_build_route_cannot_express() {
+        let guarded = subroute_site(
+            "admin.scottkey.me",
+            json!([
+                { "match": [{ "not": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] } }] }],
+                  "handle": [{ "handler": "static_response", "status_code": 403 }] },
+                { "handle": [
+                    { "handler": "headers", "response": { "set": { "X-Frame-Options": ["DENY"] } } },
+                    { "handler": "encode", "encodings": { "gzip": {} } },
+                    { "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }
+                ] }
+            ]),
+        );
+        let split = subroute_site(
+            "app.scottkey.me",
+            json!([
+                { "group": "group2",
+                  "match": [{ "path": ["/api/*"] }],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.41:9000" }] }] },
+                { "group": "group2",
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.41:3000" }] }] }
+            ]),
+        );
+        let wildcard = subroute_site(
+            "*.scottkey.me",
+            json!([
+                { "match": [{ "host": ["jelly.scottkey.me"] }],
+                  "handle": [{ "handler": "subroute", "routes": [
+                      { "handle": [{ "handler": "reverse_proxy",
+                                     "upstreams": [{ "dial": "10.0.0.30:8096" }] }] }
+                  ] }],
+                  "terminal": true },
+                { "handle": [{ "handler": "static_response", "abort": true }] }
+            ]),
+        );
+        for (mut cfg, host) in [
+            (guarded, "admin.scottkey.me"),
+            (split, "app.scottkey.me"),
+            (wildcard, "*.scottkey.me"),
+        ] {
+            let before = cfg.clone();
+            if let Err(e) = replace(&mut cfg, host) {
+                let e = e.to_string();
+                assert!(
+                    e.contains("by hand") || e.contains("not a reverse proxy"),
+                    "{host}: {e}"
+                );
+            } else {
+                panic!("{host} was replaced");
+            }
+            assert_eq!(cfg, before);
+        }
+    }
+
+    #[test]
+    fn replace_refuses_extra_handlers_around_a_single_proxy() {
+        let mut cfg = subroute_site(
+            "admin.scottkey.me",
+            json!([
+                { "match": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] } }],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = replace(&mut cfg, "admin.scottkey.me")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "route for admin.scottkey.me has extra handlers/matchers; edit it by hand"
+        );
+        let mut cfg = subroute_site(
+            "auth.scottkey.me",
+            json!([
+                { "handle": [
+                    { "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.50:9091" }],
+                      "handle_response": [{ "match": { "status_code": [2] } }] },
+                    { "handler": "headers", "request": { "set": { "X-Auth": ["1"] } } }
+                ] }
+            ]),
+        );
+        assert!(replace(&mut cfg, "auth.scottkey.me").is_err());
+    }
+
+    #[test]
+    fn replace_rewrites_a_plain_single_proxy_subroute() {
+        let mut cfg = caddyfile_style();
+        let e = replace(&mut cfg, "gitea.scottkey.me").unwrap();
+        assert_eq!(e.action, RouteAction::Updated);
+        assert_eq!(
+            routes(&cfg)[0],
+            build_route(
+                "gitea.scottkey.me",
+                &["10.0.0.99:80".into()],
+                &ProxyOptions::default()
+            )
+        );
     }
 }
