@@ -84,6 +84,7 @@ pub struct CaddyEndpoint {
     #[secret]
     pub api_key: String,
     pub enabled: bool,
+    pub adopted: Option<bool>,
 }
 
 #[cfg(test)]
@@ -369,6 +370,7 @@ mod tests {
             || {
                 for (tool, args) in [
                     ("caddy.reload", json!({"name": "edge", "dryRun": true})),
+                    ("caddy.adopt", json!({"name": "edge", "dryRun": true})),
                     (
                         "caddy.route.set",
                         json!({"name": "edge", "host": "a.example.com", "upstream": ["10.0.0.5:80"], "dryRun": true}),
@@ -501,8 +503,8 @@ mod tests {
     fn route_set_writes_tls_and_route_atomically() {
         let fake = Fake::new(live(), 0);
         let mut out = None;
-        let calls =
-            fake.serve(|| out = Some(block(tools::set_route(&c(), &set_args(), false)).unwrap()));
+        let calls = fake
+            .serve(|| out = Some(block(tools::set_route(&c(), &set_args(), false, true)).unwrap()));
         let out = out.unwrap();
         assert!(out.changed && !out.dry_run);
         assert_eq!(out.route.hosts, vec!["orca.scottkey.me"]);
@@ -534,7 +536,7 @@ mod tests {
         assert!(report.contains("\"dryRun\":false"), "{report}");
 
         let calls = fake.serve(|| {
-            let again = block(tools::set_route(&c(), &set_args(), false)).unwrap();
+            let again = block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
             assert!(!again.changed);
             assert_eq!(again.action, routes::RouteAction::Unchanged);
             assert_eq!(again.tls.action, tls::TlsAction::Covered);
@@ -546,8 +548,8 @@ mod tests {
     fn route_set_dry_run_reads_and_plans_without_writing() {
         let fake = Fake::new(live(), 0);
         let mut out = None;
-        let calls =
-            fake.serve(|| out = Some(block(tools::set_route(&c(), &set_args(), true)).unwrap()));
+        let calls = fake
+            .serve(|| out = Some(block(tools::set_route(&c(), &set_args(), true, true)).unwrap()));
         let out = out.unwrap();
         assert!(out.dry_run && out.changed);
         assert_eq!(out.index, 2);
@@ -567,7 +569,7 @@ mod tests {
         let calls = fake.serve(|| {
             let mut a = set_args();
             a.host = "static.scottkey.me".into();
-            let e = block(tools::set_route(&c(), &a, false))
+            let e = block(tools::set_route(&c(), &a, false, true))
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("other conditions"), "{e}");
@@ -582,7 +584,7 @@ mod tests {
         let calls = fake.serve(|| {
             let mut a = set_args();
             a.upstream = vec!["127.0.0.1:2019".into()];
-            let e = block(tools::set_route(&c(), &a, false))
+            let e = block(tools::set_route(&c(), &a, false, true))
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("admin API"), "{e}");
@@ -594,14 +596,14 @@ mod tests {
     fn concurrent_changes_are_retried_then_reported() {
         let fake = Fake::new(live(), 2);
         let calls = fake.serve(|| {
-            block(tools::set_route(&c(), &set_args(), false)).unwrap();
+            block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
         });
         assert_eq!(writes(&calls).len(), 3);
         assert_eq!(calls.iter().filter(|c| c.method == "GET").count(), 3);
 
         let fake = Fake::new(live(), tools::MAX_ATTEMPTS);
         let calls = fake.serve(|| {
-            let e = block(tools::set_route(&c(), &set_args(), false)).unwrap_err();
+            let e = block(tools::set_route(&c(), &set_args(), false, true)).unwrap_err();
             assert!(api::is_conflict(&e), "{e:#}");
         });
         assert_eq!(writes(&calls).len(), tools::MAX_ATTEMPTS);
@@ -621,7 +623,7 @@ mod tests {
                     a.host = host.into();
                     a.upstream = vec![up.into()];
                     assert!(
-                        block(tools::set_route(&c(), &a, false)).is_err(),
+                        block(tools::set_route(&c(), &a, false, true)).is_err(),
                         "{host} {up}"
                     );
                 }
@@ -640,13 +642,13 @@ mod tests {
         };
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let e = block(tools::delete_route(&c(), &args, false)).unwrap_err();
+            let e = block(tools::delete_route(&c(), &args, false, true)).unwrap_err();
             assert!(format!("{e:#}").contains("no reverse-proxy route"), "{e:#}");
         });
         assert!(writes(&calls).is_empty());
         args.ignore_missing = true;
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, false)).unwrap();
+            let r = block(tools::delete_route(&c(), &args, false, true)).unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
             assert_eq!(r.index, None);
         });
@@ -667,7 +669,7 @@ mod tests {
         ]);
         let fake = Fake::new(cfg, 0);
         fake.serve(|| {
-            let r = block(tools::set_route(&c(), &set_args(), false)).unwrap();
+            let r = block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
             assert_eq!(r.index, 1);
             assert!(
                 r.warnings
@@ -698,14 +700,14 @@ mod tests {
         let calls = fake.serve(|| {
             let e = format!(
                 "{:#}",
-                block(tools::delete_route(&c(), &args, false)).unwrap_err()
+                block(tools::delete_route(&c(), &args, false, true)).unwrap_err()
             );
             assert!(e.contains("srv1") && e.contains("--server"), "{e}");
         });
         assert!(writes(&calls).is_empty());
         args.host = "nope.scottkey.me".into();
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, false)).unwrap();
+            let r = block(tools::delete_route(&c(), &args, false, true)).unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
         });
         assert!(writes(&calls).is_empty());
@@ -721,13 +723,13 @@ mod tests {
         };
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, true)).unwrap();
+            let r = block(tools::delete_route(&c(), &args, true, true)).unwrap();
             assert!(r.dry_run);
             assert_eq!(r.action, routes::RouteAction::Removed);
         });
         assert!(writes(&calls).is_empty());
         let calls = fake.serve(|| {
-            block(tools::delete_route(&c(), &args, false)).unwrap();
+            block(tools::delete_route(&c(), &args, false, true)).unwrap();
         });
         let w = writes(&calls);
         assert_eq!(w[0].path, "config/apps");
@@ -791,6 +793,98 @@ mod tests {
         assert_eq!(w[0].body, json!({"config": {"persist": true}}));
     }
 
+    fn persist_false() -> Value {
+        let mut cfg = live();
+        cfg["admin"] = json!({"config": {"persist": false}});
+        cfg
+    }
+
+    #[test]
+    fn adopt_turns_persist_back_on_in_one_write() {
+        let fake = Fake::new(persist_false(), 0);
+        let calls = fake.serve(|| {
+            let r = block(tools::adopt(&c(), false, false)).unwrap();
+            assert_eq!(r.action, tools::AdoptAction::Adopted);
+            assert!(r.persist && !r.dry_run);
+            assert_eq!(r.changes.len(), 1);
+            assert_eq!(r.autosave, tools::AUTOSAVE);
+            assert_eq!(r.required_host_change, tools::required_host_change());
+        });
+        let w = writes(&calls);
+        assert_eq!(w.len(), 1, "{calls:?}");
+        assert_eq!(
+            (w[0].method.as_str(), w[0].path.as_str()),
+            ("PATCH", "config/admin")
+        );
+        assert_eq!(w[0].body, json!({"config": {"persist": true}}));
+    }
+
+    #[test]
+    fn adopt_with_persist_on_forces_one_autosave_write() {
+        let fake = Fake::new(live(), 0);
+        let calls = fake.serve(|| {
+            let r = block(tools::adopt(&c(), false, false)).unwrap();
+            assert_eq!(r.action, tools::AdoptAction::Adopted);
+            assert!(r.persist && r.changes.is_empty());
+        });
+        let w = writes(&calls);
+        assert_eq!(w.len(), 1, "{calls:?}");
+        assert_eq!(
+            (w[0].method.as_str(), w[0].path.as_str()),
+            ("POST", "config/")
+        );
+        assert!(w[0].headers.contains("must-revalidate"), "{}", w[0].headers);
+        assert_eq!(fake.config(), live());
+    }
+
+    #[test]
+    fn adopt_of_an_adopted_instance_is_unchanged() {
+        let fake = Fake::new(live(), 0);
+        let calls = fake.serve(|| {
+            let r = block(tools::adopt(&c(), true, false)).unwrap();
+            assert_eq!(r.action, tools::AdoptAction::Unchanged);
+            assert!(r.persist && r.changes.is_empty());
+        });
+        assert!(writes(&calls).is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn adopt_dry_run_writes_nothing() {
+        for cfg in [persist_false(), live()] {
+            let fake = Fake::new(cfg.clone(), 0);
+            let calls = fake.serve(|| {
+                let r = block(tools::adopt(&c(), false, true)).unwrap();
+                assert!(r.dry_run);
+                assert_eq!(r.action, tools::AdoptAction::Adopted);
+                assert_eq!(r.persist, cfg == live());
+            });
+            assert!(writes(&calls).is_empty(), "{calls:?}");
+            assert_eq!(fake.config(), cfg);
+        }
+    }
+
+    #[test]
+    fn route_create_warns_until_adopted() {
+        for adopted in [false, true] {
+            let fake = Fake::new(live(), 0);
+            fake.serve(|| {
+                let out = block(tools::create_route(
+                    &c(),
+                    &create_args("new.scottkey.me", "10.0.0.50:8000"),
+                    false,
+                    adopted,
+                ))
+                .unwrap();
+                assert_eq!(
+                    out.warnings.contains(&tools::NOT_ADOPTED.to_string()),
+                    !adopted,
+                    "{:?}",
+                    out.warnings
+                );
+            });
+        }
+    }
+
     #[test]
     fn reload_dry_run_only_reads() {
         let fake = Fake::new(live(), 0);
@@ -838,13 +932,13 @@ mod tests {
         let calls = serve(
             |m, p| (m == "GET" && p == "config/").then(|| (200, vec![], live().to_string())),
             || {
-                let e = block(tools::set_route(&c(), &set_args(), false))
+                let e = block(tools::set_route(&c(), &set_args(), false, true))
                     .unwrap_err()
                     .to_string();
                 assert!(e.contains("no Etag"), "{e}");
                 let e = block(tools::reload(&c(), false)).unwrap_err().to_string();
                 assert!(e.contains("no Etag"), "{e}");
-                assert!(block(tools::set_route(&c(), &set_args(), true)).is_ok());
+                assert!(block(tools::set_route(&c(), &set_args(), true, true)).is_ok());
             },
         );
         assert!(calls.iter().all(|c| c.method == "GET"), "{calls:?}");
@@ -870,6 +964,7 @@ mod tests {
                 &c(),
                 &create_args("new.scottkey.me", "10.0.0.50:8000"),
                 false,
+                true,
             ))
             .unwrap();
             assert!(out.changed && !out.dry_run);
@@ -905,6 +1000,7 @@ mod tests {
                 &c(),
                 &create_args("caddy.scottkey.me", "10.0.0.50:8000"),
                 false,
+                true,
             ))
             .unwrap_err()
             .to_string();
