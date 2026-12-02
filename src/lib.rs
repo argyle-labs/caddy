@@ -84,7 +84,8 @@ pub struct CaddyEndpoint {
     #[secret]
     pub api_key: String,
     pub enabled: bool,
-    pub adopted: Option<bool>,
+    pub persist_ready: Option<bool>,
+    pub host_confirmed: Option<bool>,
 }
 
 #[cfg(test)]
@@ -503,8 +504,17 @@ mod tests {
     fn route_set_writes_tls_and_route_atomically() {
         let fake = Fake::new(live(), 0);
         let mut out = None;
-        let calls = fake
-            .serve(|| out = Some(block(tools::set_route(&c(), &set_args(), false, true)).unwrap()));
+        let calls = fake.serve(|| {
+            out = Some(
+                block(tools::set_route(
+                    &c(),
+                    &set_args(),
+                    false,
+                    tools::Adoption::HostConfirmed,
+                ))
+                .unwrap(),
+            )
+        });
         let out = out.unwrap();
         assert!(out.changed && !out.dry_run);
         assert_eq!(out.route.hosts, vec!["orca.scottkey.me"]);
@@ -536,7 +546,13 @@ mod tests {
         assert!(report.contains("\"dryRun\":false"), "{report}");
 
         let calls = fake.serve(|| {
-            let again = block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
+            let again = block(tools::set_route(
+                &c(),
+                &set_args(),
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert!(!again.changed);
             assert_eq!(again.action, routes::RouteAction::Unchanged);
             assert_eq!(again.tls.action, tls::TlsAction::Covered);
@@ -548,8 +564,17 @@ mod tests {
     fn route_set_dry_run_reads_and_plans_without_writing() {
         let fake = Fake::new(live(), 0);
         let mut out = None;
-        let calls = fake
-            .serve(|| out = Some(block(tools::set_route(&c(), &set_args(), true, true)).unwrap()));
+        let calls = fake.serve(|| {
+            out = Some(
+                block(tools::set_route(
+                    &c(),
+                    &set_args(),
+                    true,
+                    tools::Adoption::HostConfirmed,
+                ))
+                .unwrap(),
+            )
+        });
         let out = out.unwrap();
         assert!(out.dry_run && out.changed);
         assert_eq!(out.index, 2);
@@ -569,9 +594,14 @@ mod tests {
         let calls = fake.serve(|| {
             let mut a = set_args();
             a.host = "static.scottkey.me".into();
-            let e = block(tools::set_route(&c(), &a, false, true))
-                .unwrap_err()
-                .to_string();
+            let e = block(tools::set_route(
+                &c(),
+                &a,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("other conditions"), "{e}");
         });
         assert!(writes(&calls).is_empty(), "{calls:?}");
@@ -584,9 +614,14 @@ mod tests {
         let calls = fake.serve(|| {
             let mut a = set_args();
             a.upstream = vec!["127.0.0.1:2019".into()];
-            let e = block(tools::set_route(&c(), &a, false, true))
-                .unwrap_err()
-                .to_string();
+            let e = block(tools::set_route(
+                &c(),
+                &a,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("admin API"), "{e}");
         });
         assert!(writes(&calls).is_empty());
@@ -596,14 +631,26 @@ mod tests {
     fn concurrent_changes_are_retried_then_reported() {
         let fake = Fake::new(live(), 2);
         let calls = fake.serve(|| {
-            block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
+            block(tools::set_route(
+                &c(),
+                &set_args(),
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
         });
         assert_eq!(writes(&calls).len(), 3);
         assert_eq!(calls.iter().filter(|c| c.method == "GET").count(), 3);
 
         let fake = Fake::new(live(), tools::MAX_ATTEMPTS);
         let calls = fake.serve(|| {
-            let e = block(tools::set_route(&c(), &set_args(), false, true)).unwrap_err();
+            let e = block(tools::set_route(
+                &c(),
+                &set_args(),
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap_err();
             assert!(api::is_conflict(&e), "{e:#}");
         });
         assert_eq!(writes(&calls).len(), tools::MAX_ATTEMPTS);
@@ -623,7 +670,13 @@ mod tests {
                     a.host = host.into();
                     a.upstream = vec![up.into()];
                     assert!(
-                        block(tools::set_route(&c(), &a, false, true)).is_err(),
+                        block(tools::set_route(
+                            &c(),
+                            &a,
+                            false,
+                            tools::Adoption::HostConfirmed
+                        ))
+                        .is_err(),
                         "{host} {up}"
                     );
                 }
@@ -642,13 +695,25 @@ mod tests {
         };
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let e = block(tools::delete_route(&c(), &args, false, true)).unwrap_err();
+            let e = block(tools::delete_route(
+                &c(),
+                &args,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap_err();
             assert!(format!("{e:#}").contains("no reverse-proxy route"), "{e:#}");
         });
         assert!(writes(&calls).is_empty());
         args.ignore_missing = true;
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, false, true)).unwrap();
+            let r = block(tools::delete_route(
+                &c(),
+                &args,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
             assert_eq!(r.index, None);
         });
@@ -669,7 +734,13 @@ mod tests {
         ]);
         let fake = Fake::new(cfg, 0);
         fake.serve(|| {
-            let r = block(tools::set_route(&c(), &set_args(), false, true)).unwrap();
+            let r = block(tools::set_route(
+                &c(),
+                &set_args(),
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert_eq!(r.index, 1);
             assert!(
                 r.warnings
@@ -700,14 +771,26 @@ mod tests {
         let calls = fake.serve(|| {
             let e = format!(
                 "{:#}",
-                block(tools::delete_route(&c(), &args, false, true)).unwrap_err()
+                block(tools::delete_route(
+                    &c(),
+                    &args,
+                    false,
+                    tools::Adoption::HostConfirmed
+                ))
+                .unwrap_err()
             );
             assert!(e.contains("srv1") && e.contains("--server"), "{e}");
         });
         assert!(writes(&calls).is_empty());
         args.host = "nope.scottkey.me".into();
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, false, true)).unwrap();
+            let r = block(tools::delete_route(
+                &c(),
+                &args,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
         });
         assert!(writes(&calls).is_empty());
@@ -723,13 +806,25 @@ mod tests {
         };
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::delete_route(&c(), &args, true, true)).unwrap();
+            let r = block(tools::delete_route(
+                &c(),
+                &args,
+                true,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert!(r.dry_run);
             assert_eq!(r.action, routes::RouteAction::Removed);
         });
         assert!(writes(&calls).is_empty());
         let calls = fake.serve(|| {
-            block(tools::delete_route(&c(), &args, false, true)).unwrap();
+            block(tools::delete_route(
+                &c(),
+                &args,
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
         });
         let w = writes(&calls);
         assert_eq!(w[0].path, "config/apps");
@@ -803,7 +898,7 @@ mod tests {
     fn adopt_turns_persist_back_on_in_one_write() {
         let fake = Fake::new(persist_false(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::adopt(&c(), false, false)).unwrap();
+            let r = block(tools::adopt(&c(), false, false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Adopted);
             assert!(!r.persist_before && r.persist_after && !r.dry_run);
             assert_eq!(r.changes.len(), 1);
@@ -823,7 +918,7 @@ mod tests {
     fn adopt_with_persist_on_makes_no_writes() {
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::adopt(&c(), false, false)).unwrap();
+            let r = block(tools::adopt(&c(), false, false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Adopted);
             assert!(r.persist_before && r.persist_after && r.changes.is_empty());
         });
@@ -835,7 +930,7 @@ mod tests {
     fn adopt_of_an_adopted_instance_is_unchanged() {
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::adopt(&c(), true, false)).unwrap();
+            let r = block(tools::adopt(&c(), true, false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Unchanged);
             assert!(r.persist_before && r.persist_after && r.changes.is_empty());
         });
@@ -847,7 +942,7 @@ mod tests {
         for cfg in [persist_false(), live()] {
             let fake = Fake::new(cfg.clone(), 0);
             let calls = fake.serve(|| {
-                let r = block(tools::adopt(&c(), false, true)).unwrap();
+                let r = block(tools::adopt(&c(), false, false, true)).unwrap();
                 assert!(r.dry_run);
                 assert_eq!(r.action, tools::AdoptAction::Adopted);
                 assert_eq!(r.persist_before, cfg == live());
@@ -859,8 +954,13 @@ mod tests {
     }
 
     #[test]
-    fn route_create_warns_until_adopted() {
-        for adopted in [false, true] {
+    fn route_create_warns_until_host_confirmed() {
+        use tools::Adoption::*;
+        for (adopted, want) in [
+            (NotAdopted, Some(tools::NOT_ADOPTED)),
+            (PersistReady, Some(tools::HOST_RELOADS_CADDYFILE)),
+            (HostConfirmed, None),
+        ] {
             let fake = Fake::new(live(), 0);
             fake.serve(|| {
                 let out = block(tools::create_route(
@@ -870,14 +970,53 @@ mod tests {
                     adopted,
                 ))
                 .unwrap();
+                let w: Vec<&str> = out
+                    .warnings
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|w| *w == tools::NOT_ADOPTED || *w == tools::HOST_RELOADS_CADDYFILE)
+                    .collect();
+                assert_eq!(w, want.into_iter().collect::<Vec<_>>(), "{adopted:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn adopt_warns_of_host_reload_until_confirmed() {
+        for confirm in [false, true] {
+            let fake = Fake::new(live(), 0);
+            fake.serve(|| {
+                let r = block(tools::adopt(&c(), true, confirm, false)).unwrap();
                 assert_eq!(
-                    out.warnings.contains(&tools::NOT_ADOPTED.to_string()),
-                    !adopted,
+                    r.warnings
+                        .contains(&tools::HOST_RELOADS_CADDYFILE.to_string()),
+                    !confirm,
                     "{:?}",
-                    out.warnings
+                    r.warnings
                 );
             });
         }
+    }
+
+    #[test]
+    fn adopt_records_persist_ready_then_host_confirmed() {
+        use tools::Adoption::*;
+        let mut row = EndpointRow {
+            name: "edge".into(),
+            api_key: String::new(),
+            routes: vec![].into(),
+            enabled: true,
+            persist_ready: None,
+            host_confirmed: None,
+        };
+        assert_eq!(tools::Adoption::of(&row), NotAdopted);
+        assert!(!tools::record_adoption(&mut row, true, true));
+        assert_eq!(tools::Adoption::of(&row), NotAdopted);
+        assert!(tools::record_adoption(&mut row, false, false));
+        assert_eq!(tools::Adoption::of(&row), PersistReady);
+        assert!(!tools::record_adoption(&mut row, false, false));
+        assert!(tools::record_adoption(&mut row, true, false));
+        assert_eq!(tools::Adoption::of(&row), HostConfirmed);
     }
 
     #[test]
@@ -927,13 +1066,24 @@ mod tests {
         let calls = serve(
             |m, p| (m == "GET" && p == "config/").then(|| (200, vec![], live().to_string())),
             || {
-                let e = block(tools::set_route(&c(), &set_args(), false, true))
-                    .unwrap_err()
-                    .to_string();
+                let e = block(tools::set_route(
+                    &c(),
+                    &set_args(),
+                    false,
+                    tools::Adoption::HostConfirmed,
+                ))
+                .unwrap_err()
+                .to_string();
                 assert!(e.contains("no Etag"), "{e}");
                 let e = block(tools::reload(&c(), false)).unwrap_err().to_string();
                 assert!(e.contains("no Etag"), "{e}");
-                assert!(block(tools::set_route(&c(), &set_args(), true, true)).is_ok());
+                assert!(block(tools::set_route(
+                    &c(),
+                    &set_args(),
+                    true,
+                    tools::Adoption::HostConfirmed
+                ))
+                .is_ok());
             },
         );
         assert!(calls.iter().all(|c| c.method == "GET"), "{calls:?}");
@@ -959,7 +1109,7 @@ mod tests {
                 &c(),
                 &create_args("new.scottkey.me", "10.0.0.50:8000"),
                 false,
-                true,
+                tools::Adoption::HostConfirmed,
             ))
             .unwrap();
             assert!(out.changed && !out.dry_run);
@@ -995,7 +1145,7 @@ mod tests {
                 &c(),
                 &create_args("caddy.scottkey.me", "10.0.0.50:8000"),
                 false,
-                true,
+                tools::Adoption::HostConfirmed,
             ))
             .unwrap_err()
             .to_string();
