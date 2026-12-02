@@ -989,7 +989,10 @@ pub(crate) mod tests {
         cfg["apps"]["http"]["servers"]["srv0"]["routes"]
             .as_array_mut()
             .unwrap()
-            .insert(1, json!({"handle": [{"handler": "error", "status_code": 503}]}));
+            .insert(
+                1,
+                json!({"handle": [{"handler": "error", "status_code": 503}]}),
+            );
         let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
         assert_eq!(e.index, 1);
         assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
