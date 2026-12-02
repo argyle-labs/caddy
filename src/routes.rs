@@ -232,7 +232,7 @@ fn has_inner_matchers(handle: &Value) -> bool {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .any(|r| r.get("match").is_some() || r.get("handle").is_some_and(has_inner_matchers))
+            .any(|r| has_matchers(r) || r.get("handle").is_some_and(has_inner_matchers))
     })
 }
 
@@ -335,16 +335,13 @@ pub fn create_route(
             warnings: vec![],
         });
     }
-    let at = routes
-        .iter()
-        .position(|r| shadows(r, host))
-        .unwrap_or(routes.len());
+    let (at, warnings) = insertion_point(routes, host);
     routes.insert(at, route.clone());
     Ok(RouteEdit {
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -442,10 +439,7 @@ pub fn upsert_route(
             warnings: vec![],
         });
     }
-    let at = routes
-        .iter()
-        .position(|r| shadows(r, host))
-        .unwrap_or(routes.len());
+    let (at, warnings) = insertion_point(routes, host);
     let route = json!({
         "match": [{ "host": [host] }],
         "handle": [{ "handler": "reverse_proxy", "upstreams": dials }],
@@ -456,7 +450,7 @@ pub fn upsert_route(
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -653,22 +647,50 @@ fn other_hosts(route: &Value, host: &str) -> Vec<String> {
         .collect()
 }
 
-fn writes_response(route: &Value) -> bool {
+fn has_matchers(route: &Value) -> bool {
+    route
+        .get("match")
+        .and_then(Value::as_array)
+        .is_some_and(|ms| !ms.is_empty())
+}
+
+/// With `conditional`, inner subroute matchers are ignored; otherwise only matcher-less inner routes count.
+fn writes_response(route: &Value, conditional: bool) -> bool {
     route
         .get("handle")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .any(|h| match h.get("handler").and_then(Value::as_str) {
-            Some("reverse_proxy" | "static_response" | "file_server") => true,
+            Some("reverse_proxy" | "static_response" | "file_server" | "error") => true,
             Some("subroute") => h
                 .get("routes")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .any(writes_response),
+                .any(|r| (conditional || !has_matchers(r)) && writes_response(r, conditional)),
             _ => false,
         })
+}
+
+fn insertion_point(routes: &[Value], host: &str) -> (usize, Vec<String>) {
+    let at = routes
+        .iter()
+        .position(|r| shadows(r, host))
+        .unwrap_or(routes.len());
+    let warnings = routes[..at]
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !has_matchers(r)
+                && r.get("terminal").and_then(Value::as_bool) != Some(true)
+                && writes_response(r, true)
+        })
+        .map(|(i, _)| {
+            format!("route {i} conditionally handles all hosts; new route placed after it")
+        })
+        .collect();
+    (at, warnings)
 }
 
 fn shadows(route: &Value, host: &str) -> bool {
@@ -678,7 +700,7 @@ fn shadows(route: &Value, host: &str) -> bool {
         .map_or(&[][..], Vec::as_slice);
     // A matcher-less route that writes a response ends the chain for every host even without `terminal`.
     if route.get("terminal").and_then(Value::as_bool) != Some(true) {
-        return matchers.is_empty() && writes_response(route);
+        return matchers.is_empty() && writes_response(route, false);
     }
     matchers.is_empty()
         || matchers.iter().any(|m| {
@@ -977,6 +999,42 @@ pub(crate) mod tests {
                 json!({"handle": [{"handler": "subroute", "routes": [
                     {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
                 ]}]}),
+            );
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
+    }
+
+    #[test]
+    fn non_terminal_route_with_conditional_proxy_does_not_shadow() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"] = json!([
+            {"handle": [
+                {"handler": "headers"},
+                {"handler": "subroute", "routes": [
+                    {"match": [{"path": ["/api/*"]}],
+                     "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
+                ]}
+            ]}
+        ]);
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
+        assert_eq!(
+            e.warnings,
+            vec!["route 0 conditionally handles all hosts; new route placed after it"]
+        );
+    }
+
+    #[test]
+    fn non_terminal_matcherless_error_route_shadows() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"handle": [{"handler": "error", "status_code": 503}]}),
             );
         let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
         assert_eq!(e.index, 1);
@@ -1289,6 +1347,31 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
         assert_eq!(e.warnings, vec![warning("lan.scottkey.me")]);
+    }
+
+    #[test]
+    fn create_ignores_an_empty_inner_match() {
+        let mut cfg = subroute_site(
+            "lan.scottkey.me",
+            json!([
+                { "match": [],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "lan.scottkey.me",
+            &["10.0.0.40:80".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            e.warnings.iter().all(|w| !w.contains("inner matchers")),
+            "{:?}",
+            e.warnings
+        );
     }
 
     #[test]
