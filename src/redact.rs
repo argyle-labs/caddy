@@ -273,7 +273,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("https://<redacted>@cfg.example.com/caddy.json"),
+            text.contains(&format!("https://{REDACTED}@cfg.example.com/caddy.json")),
             "{text}"
         );
         for p in [
@@ -306,15 +306,15 @@ mod tests {
     fn userinfo_is_over_redacted_when_ambiguous() {
         assert_eq!(
             strip_userinfo("postgres://u:pa/ss@db/x").unwrap(),
-            "postgres://<redacted>@db/x"
+            format!("postgres://{REDACTED}@db/x")
         );
         assert_eq!(
             strip_userinfo("u:p#w@host:6379").unwrap(),
-            "<redacted>@host:6379"
+            format!("{REDACTED}@host:6379")
         );
         assert_eq!(
             strip_userinfo("https://example.com/a@b").unwrap(),
-            "https://<redacted>@b"
+            format!("https://{REDACTED}@b")
         );
         assert!(strip_userinfo("ops@example.com").is_none());
         assert!(strip_userinfo("https://example.com/x").is_none());
@@ -324,11 +324,11 @@ mod tests {
     fn tokens_inside_free_text_are_cleaned() {
         assert_eq!(
             strip_userinfo("redis://:pw@10.0.0.5:6379 ").unwrap(),
-            "redis://<redacted>@10.0.0.5:6379 "
+            format!("redis://{REDACTED}@10.0.0.5:6379 ")
         );
         assert_eq!(
             strip_userinfo("fetch https://a:b@cfg.example.com/x then retry").unwrap(),
-            "fetch https://<redacted>@cfg.example.com/x then retry"
+            format!("fetch https://{REDACTED}@cfg.example.com/x then retry")
         );
     }
 
@@ -336,7 +336,7 @@ mod tests {
     fn secret_query_params_are_redacted() {
         assert_eq!(
             strip_userinfo("https://cfg.example.com/c.json?token=abc&v=2#top").unwrap(),
-            "https://cfg.example.com/c.json?token=<redacted>&v=2#top"
+            format!("https://cfg.example.com/c.json?token={REDACTED}&v=2#top")
         );
         assert!(strip_userinfo("https://cfg.example.com/c.json?v=2").is_none());
     }
@@ -364,11 +364,11 @@ mod tests {
     fn schemeless_and_encoded_query_names_are_redacted() {
         assert_eq!(
             strip_userinfo("host/path?token=abc").unwrap(),
-            "host/path?token=<redacted>"
+            format!("host/path?token={REDACTED}")
         );
         assert_eq!(
             strip_userinfo("https://x.example.com/a?api%5Fkey=x&v=1").unwrap(),
-            "https://x.example.com/a?api%5Fkey=<redacted>&v=1"
+            format!("https://x.example.com/a?api%5Fkey={REDACTED}&v=1")
         );
     }
 

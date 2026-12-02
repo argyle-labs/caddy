@@ -1165,7 +1165,7 @@ pub(crate) mod tests {
             json!([{ "dial": "user:pw@10.0.0.5:8080" }]);
         assert_eq!(
             list_routes(&cfg)[0].upstreams,
-            vec!["<redacted>@10.0.0.5:8080"]
+            vec![format!("{}@10.0.0.5:8080", plugin_toolkit::scrub::REDACTED)]
         );
     }
 
