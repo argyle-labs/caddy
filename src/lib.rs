@@ -821,4 +821,68 @@ mod tests {
         );
         assert!(calls.iter().all(|c| c.method == "GET"), "{calls:?}");
     }
+    fn create_args(host: &str, upstream: &str) -> tools::RouteCreateArgs {
+        tools::RouteCreateArgs {
+            name: "edge".into(),
+            host: host.into(),
+            upstream: vec![upstream.into()],
+            server: None,
+            streaming: false,
+            max_body_bytes: None,
+            replace: false,
+        }
+    }
+
+    #[test]
+    fn route_create_on_an_adapted_caddyfile_writes_once_and_keeps_every_route() {
+        let before = routes::tests::adapted();
+        let fake = Fake::new(before.clone(), 0);
+        let calls = fake.serve(|| {
+            let out = block(tools::create_route(
+                &c(),
+                &create_args("new.scottkey.me", "10.0.0.50:8000"),
+                false,
+            ))
+            .unwrap();
+            assert!(out.changed && !out.dry_run);
+            assert_eq!(out.action, routes::RouteAction::Inserted);
+        });
+        let w = writes(&calls);
+        assert_eq!(w.len(), 1, "{calls:?}");
+        assert_eq!(
+            (w[0].method.as_str(), w[0].path.as_str()),
+            ("PATCH", "config/apps")
+        );
+        assert!(w[0].headers.contains("if-match"), "{}", w[0].headers);
+        let old = before["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array()
+            .unwrap();
+        let new = fake.config()["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(new.len(), old.len() + 1);
+        assert_eq!(&new[..old.len()], &old[..]);
+        assert_eq!(
+            routes::route_hosts(&new[old.len()]),
+            vec!["new.scottkey.me"]
+        );
+    }
+
+    #[test]
+    fn route_create_refuses_the_management_site() {
+        let fake = Fake::new(routes::tests::adapted(), 0);
+        let calls = fake.serve(|| {
+            let e = block(tools::create_route(
+                &c(),
+                &create_args("caddy.scottkey.me", "10.0.0.50:8000"),
+                false,
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("admin API"), "{e}");
+        });
+        assert!(writes(&calls).is_empty(), "{calls:?}");
+        assert_eq!(fake.config(), routes::tests::adapted());
+    }
 }
