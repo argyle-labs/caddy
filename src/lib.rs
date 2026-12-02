@@ -374,6 +374,10 @@ mod tests {
                         json!({"name": "edge", "host": "a.example.com", "upstream": ["10.0.0.5:80"], "dryRun": true}),
                     ),
                     (
+                        "caddy.route.create",
+                        json!({"name": "edge", "host": "a.example.com", "upstream": ["10.0.0.5:80"], "streaming": true, "dryRun": true}),
+                    ),
+                    (
                         "caddy.route.delete",
                         json!({"name": "edge", "host": "a.example.com", "dryRun": true}),
                     ),
@@ -627,11 +631,34 @@ mod tests {
     }
 
     #[test]
+    fn route_delete_of_a_missing_host_honours_ignore_missing() {
+        let mut args = tools::RouteDeleteArgs {
+            name: "edge".into(),
+            host: "nope.scottkey.me".into(),
+            server: None,
+            ignore_missing: false,
+        };
+        let fake = Fake::new(live(), 0);
+        let calls = fake.serve(|| {
+            let e = block(tools::delete_route(&c(), &args, false)).unwrap_err();
+            assert!(format!("{e:#}").contains("no reverse-proxy route"), "{e:#}");
+        });
+        assert!(writes(&calls).is_empty());
+        args.ignore_missing = true;
+        let calls = fake.serve(|| {
+            let r = block(tools::delete_route(&c(), &args, false)).unwrap();
+            assert_eq!(r.action, routes::RouteAction::Unchanged);
+        });
+        assert!(writes(&calls).is_empty());
+    }
+
+    #[test]
     fn route_delete_writes_apps_and_dry_run_does_not() {
         let args = tools::RouteDeleteArgs {
             name: "edge".into(),
             host: "gitea.scottkey.me".into(),
             server: None,
+            ignore_missing: false,
         };
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {

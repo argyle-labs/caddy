@@ -130,6 +130,138 @@ pub fn choose_server(config: &Value, requested: Option<&str>) -> Result<String> 
     }
 }
 
+pub fn https_server(config: &Value, requested: Option<&str>) -> Result<String> {
+    if requested.is_some() {
+        return choose_server(config, requested);
+    }
+    let tls: Vec<&String> = servers_map(config)
+        .into_iter()
+        .flatten()
+        .filter(|(_, srv)| {
+            srv.get("listen")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|l| l.ends_with(":443"))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    match tls.as_slice() {
+        [only] => Ok((*only).clone()),
+        [] => choose_server(config, None),
+        many => bail!(
+            "multiple http servers listen on :443 ({}); specify --server",
+            many.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyOptions {
+    pub streaming: bool,
+    pub max_body_bytes: Option<u64>,
+}
+
+pub fn build_route(host: &str, upstreams: &[String], opts: &ProxyOptions) -> Value {
+    let dials: Vec<Value> = upstreams.iter().map(|u| json!({ "dial": u })).collect();
+    let mut proxy = json!({ "handler": "reverse_proxy", "upstreams": dials });
+    if opts.streaming {
+        proxy["flush_interval"] = json!(-1);
+    }
+    let mut handle = Vec::new();
+    if let Some(max) = opts.max_body_bytes {
+        handle.push(json!({ "handler": "request_body", "max_size": max }));
+    }
+    handle.push(proxy);
+    json!({
+        "match": [{ "host": [host] }],
+        "handle": handle,
+        "terminal": true,
+    })
+}
+
+fn route_options(route: &Value) -> Option<ProxyOptions> {
+    let handle = route.get("handle")?;
+    let mut found = Vec::new();
+    handlers(handle, "reverse_proxy", &mut found);
+    let [proxy] = found.as_slice() else {
+        return None;
+    };
+    let mut bodies = Vec::new();
+    handlers(handle, "request_body", &mut bodies);
+    let max_body_bytes = match bodies.as_slice() {
+        [] => None,
+        [b] => Some(b.get("max_size")?.as_u64()?),
+        _ => return None,
+    };
+    Some(ProxyOptions {
+        streaming: proxy.get("flush_interval") == Some(&json!(-1)),
+        max_body_bytes,
+    })
+}
+
+pub fn create_route(
+    config: &mut Value,
+    server: &str,
+    host: &str,
+    upstreams: &[String],
+    opts: &ProxyOptions,
+    replace: bool,
+) -> Result<RouteEdit> {
+    let pointer = routes_pointer(server);
+    let existing = host_route(config, server, host)?.map(|(i, r)| (i, r.clone()));
+    let route = build_route(host, upstreams, opts);
+    let routes = routes_mut(config, server)?;
+    if let Some((i, before)) = existing {
+        let same = route_upstreams(&before).as_deref() == Some(upstreams)
+            && route_options(&before).as_ref() == Some(opts);
+        if same {
+            return Ok(RouteEdit {
+                action: RouteAction::Unchanged,
+                index: i,
+                changes: vec![],
+            });
+        }
+        if !replace {
+            bail!(
+                "{host} already routes to {} with different settings; pass replace to overwrite",
+                route_upstreams(&before).unwrap_or_default().join(", ")
+            );
+        }
+        let others = other_hosts(&before, host);
+        if !others.is_empty() {
+            bail!(
+                "the route for {host} also serves {}; split it before replacing",
+                others.join(", ")
+            );
+        }
+        routes[i] = route.clone();
+        return Ok(RouteEdit {
+            action: RouteAction::Updated,
+            index: i,
+            changes: vec![Change::new(
+                format!("{pointer}/{i}"),
+                Some(before),
+                Some(route),
+            )],
+        });
+    }
+    let at = routes
+        .iter()
+        .position(|r| shadows(r, host))
+        .unwrap_or(routes.len());
+    routes.insert(at, route.clone());
+    Ok(RouteEdit {
+        action: RouteAction::Inserted,
+        index: at,
+        changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
+    })
+}
+
 fn routes_pointer(server: &str) -> String {
     format!("/apps/http/servers/{server}/routes")
 }
@@ -300,9 +432,13 @@ fn server_routes(srv: &Value) -> &[Value] {
 }
 
 fn proxies(handle: &Value, out: &mut Vec<Value>) {
+    handlers(handle, "reverse_proxy", out);
+}
+
+fn handlers(handle: &Value, name: &str, out: &mut Vec<Value>) {
     for h in handle.as_array().into_iter().flatten() {
         match h.get("handler").and_then(Value::as_str) {
-            Some("reverse_proxy") => out.push(h.clone()),
+            Some(n) if n == name => out.push(h.clone()),
             Some("subroute") => {
                 for r in h
                     .get("routes")
@@ -311,7 +447,7 @@ fn proxies(handle: &Value, out: &mut Vec<Value>) {
                     .flatten()
                 {
                     if let Some(inner) = r.get("handle") {
-                        proxies(inner, out);
+                        handlers(inner, name, out);
                     }
                 }
             }
@@ -704,5 +840,120 @@ mod tests {
             list_routes(&cfg)[0].upstreams,
             vec!["<redacted>@10.0.0.5:8080"]
         );
+    }
+
+    fn split_servers() -> Value {
+        json!({
+            "apps": { "http": { "servers": {
+                "srv0": { "listen": [":80"], "routes": [] },
+                "srv1": { "listen": [":443"], "routes": [] }
+            }}}
+        })
+    }
+
+    #[test]
+    fn https_server_prefers_the_443_listener() {
+        assert_eq!(https_server(&split_servers(), None).unwrap(), "srv1");
+        assert_eq!(
+            https_server(&split_servers(), Some("srv0")).unwrap(),
+            "srv0"
+        );
+        assert_eq!(https_server(&sample(), None).unwrap(), "srv0");
+        let mut two = split_servers();
+        two["apps"]["http"]["servers"]["srv0"]["listen"] = json!([":443"]);
+        assert!(https_server(&two, None).is_err());
+    }
+
+    #[test]
+    fn create_inserts_with_options() {
+        let mut cfg = caddyfile_style();
+        let opts = ProxyOptions {
+            streaming: true,
+            max_body_bytes: Some(1024),
+        };
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "llm.scottkey.me",
+            &["10.0.0.6:8000".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Inserted);
+        assert_eq!(e.index, 2);
+        let r = &routes(&cfg)[2];
+        assert_eq!(
+            r["handle"][0],
+            json!({"handler": "request_body", "max_size": 1024})
+        );
+        assert_eq!(r["handle"][1]["flush_interval"], json!(-1));
+        assert_eq!(route_hosts(&routes(&cfg)[3]), vec!["*.scottkey.me"]);
+    }
+
+    #[test]
+    fn create_is_idempotent_including_caddyfile_routes() {
+        let mut cfg = sample();
+        let opts = ProxyOptions::default();
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &["10.0.0.5:8080".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(cfg, sample());
+        let mut cfg = caddyfile_style();
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "gitea.scottkey.me",
+            &["10.0.0.20:3000".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(cfg, caddyfile_style());
+    }
+
+    #[test]
+    fn create_refuses_a_different_upstream_unless_replace() {
+        let mut cfg = sample();
+        let ups = ["10.0.0.9:80".to_string()];
+        let opts = ProxyOptions::default();
+        let e = create_route(&mut cfg, "srv0", "a.example.com", &ups, &opts, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("replace"), "{e}");
+        assert_eq!(cfg, sample());
+        let streaming = ProxyOptions {
+            streaming: true,
+            max_body_bytes: None,
+        };
+        assert!(create_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &["10.0.0.5:8080".into()],
+            &streaming,
+            false
+        )
+        .is_err());
+        let e = create_route(&mut cfg, "srv0", "a.example.com", &ups, &opts, true).unwrap();
+        assert_eq!(e.action, RouteAction::Updated);
+        assert_eq!(routes(&cfg)[0], build_route("a.example.com", &ups, &opts));
+        assert!(create_route(
+            &mut caddyfile_style(),
+            "srv0",
+            "a.scottkey.me",
+            &ups,
+            &opts,
+            true
+        )
+        .is_err());
     }
 }

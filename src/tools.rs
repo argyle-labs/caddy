@@ -404,6 +404,111 @@ async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetRe
 }
 
 #[orca_struct(args)]
+pub struct RouteCreateArgs {
+    /// Registered caddy endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Hostname to route, e.g. `service.example.com`.
+    #[arg(long)]
+    pub host: String,
+    /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
+    /// Comma-separated on the CLI.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub upstream: Vec<String>,
+    /// Http server to edit; defaults to the one listening on :443.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Flush responses immediately (`flush_interval: -1`), for SSE and other
+    /// streaming upstreams.
+    #[arg(long)]
+    #[serde(default)]
+    pub streaming: bool,
+    /// Cap request bodies at this many bytes. Caddy imposes no limit by default.
+    #[arg(long)]
+    pub max_body_bytes: Option<u64>,
+    /// Overwrite an existing route for the host whose upstreams or options differ.
+    #[arg(long)]
+    #[serde(default)]
+    pub replace: bool,
+}
+
+pub async fn create_route(
+    c: &Caddy,
+    args: &RouteCreateArgs,
+    dry_run: bool,
+) -> Result<RouteSetReport> {
+    let host = normalize_host(&args.host)?;
+    let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
+    if upstreams.is_empty() {
+        bail!("pass at least one upstream");
+    }
+    for u in &upstreams {
+        check_dial(u)?;
+    }
+    let opts = routes::ProxyOptions {
+        streaming: args.streaming,
+        max_body_bytes: args.max_body_bytes,
+    };
+    let base_url = c.base_url().to_string();
+    let planned = commit(c, dry_run, |cfg| {
+        let server = routes::https_server(cfg, args.server.as_deref())?;
+        check_segment("server", &server)?;
+        let existing = routes::host_route(cfg, &server, &host)?
+            .and_then(|(_, r)| routes::route_upstreams(r))
+            .unwrap_or_default();
+        guard_self(
+            cfg,
+            &base_url,
+            &host,
+            &[upstreams.clone(), existing].concat(),
+        )?;
+        let edit = routes::create_route(cfg, &server, &host, &upstreams, &opts, args.replace)?;
+        let (tls, tls_changes) = tls::apply(cfg, &host, false);
+        let mut changes = tls_changes;
+        changes.extend(edit.changes);
+        let mut warnings = config_warnings(cfg);
+        warnings.extend(tls.warnings.iter().cloned());
+        Ok(Planned {
+            out: RouteSetReport {
+                dry_run,
+                route: ProxyRoute {
+                    server,
+                    hosts: vec![host.clone()],
+                    upstreams: upstreams.clone(),
+                    nested: false,
+                },
+                action: edit.action,
+                index: edit.index,
+                changed: !changes.is_empty(),
+                tls,
+                changes: changes.clone(),
+                warnings,
+            },
+            changes,
+        })
+    })
+    .await?;
+    Ok(planned.out)
+}
+
+/// Create a reverse-proxy route for a host on the http server listening on
+/// :443, relying on automatic HTTPS; an uncovered host joins the DNS-01 policy
+/// as in `caddy.route.set`. The same host, upstreams and options is a no-op; a
+/// host already routed differently is refused unless `replace`, which swaps in
+/// the new route whole. One `If-Match` write of `/config/apps`; `dryRun`
+/// returns the planned changes.
+#[orca_tool(
+    domain = "caddy",
+    verb = "route.create",
+    role = "admin",
+    execute_gated = false,
+    dry_run_aware = true
+)]
+async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
+    create_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+}
+
+#[orca_struct(args)]
 pub struct RouteDeleteArgs {
     /// Registered caddy endpoint name.
     #[arg(long)]
@@ -411,9 +516,13 @@ pub struct RouteDeleteArgs {
     /// Hostname whose reverse-proxy route to remove.
     #[arg(long)]
     pub host: String,
-    /// Http server to edit; optional when the instance has exactly one.
+    /// Http server to edit; defaults to the one listening on :443.
     #[arg(long)]
     pub server: Option<String>,
+    /// Succeed without changes when no route exists for the host.
+    #[arg(long)]
+    #[serde(default)]
+    pub ignore_missing: bool,
 }
 
 #[orca_struct]
@@ -437,11 +546,27 @@ pub async fn delete_route(
     let host = normalize_host(&args.host)?;
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
-        let server = routes::choose_server(cfg, args.server.as_deref())?;
+        let server = routes::https_server(cfg, args.server.as_deref())?;
         check_segment("server", &server)?;
-        let existing = routes::host_route(cfg, &server, &host)?
-            .and_then(|(_, r)| routes::route_upstreams(r))
-            .unwrap_or_default();
+        let Some(existing) = routes::host_route(cfg, &server, &host)?
+            .map(|(_, r)| routes::route_upstreams(r).unwrap_or_default())
+        else {
+            if !args.ignore_missing {
+                bail!("no reverse-proxy route for host '{host}' on server '{server}'");
+            }
+            return Ok(Planned {
+                out: RouteDeleteReport {
+                    dry_run,
+                    server,
+                    host: host.clone(),
+                    action: RouteAction::Unchanged,
+                    index: 0,
+                    changes: vec![],
+                    warnings: config_warnings(cfg),
+                },
+                changes: vec![],
+            });
+        };
         guard_self(cfg, &base_url, &host, &existing)?;
         let edit = routes::delete_route(cfg, &server, &host)?;
         Ok(Planned {
@@ -461,7 +586,9 @@ pub async fn delete_route(
     Ok(planned.out)
 }
 
-/// Remove the reverse-proxy route for a host. A route shared with other hosts
+/// Remove the reverse-proxy route for a host, on the http server listening on
+/// :443 unless `server` is given; `ignore_missing` makes an absent host a
+/// no-op. A route shared with other hosts
 /// keeps serving them and only drops this host. Routes with non-host matchers,
 /// or hosts matched inside a subroute, are refused. One `If-Match` write of
 /// `/config/apps`; `dryRun` returns the report without writing.
@@ -644,8 +771,9 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 mod tests {
     use super::*;
 
-    const WRITES: [&str; 5] = [
+    const WRITES: [&str; 6] = [
         "caddy.reload",
+        "caddy.route.create",
         "caddy.route.set",
         "caddy.route.delete",
         "caddy.tls.ensure",
@@ -773,6 +901,19 @@ mod tests {
             &ups("10.0.0.16:2019")
         )
         .is_err());
+    }
+
+    #[test]
+    fn guard_protects_a_proxied_admin_endpoint() {
+        let cfg = json!({});
+        let base = "https://caddy.scottkey.me";
+        let ups = |u: &str| vec![u.to_string()];
+        let e = guard_self(&cfg, base, "caddy.scottkey.me", &ups("10.0.0.6:80"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("admin API"), "{e}");
+        assert!(guard_self(&cfg, base, "a.scottkey.me", &ups("127.0.0.1:2019")).is_err());
+        assert!(guard_self(&cfg, base, "a.scottkey.me", &ups("10.0.0.6:80")).is_ok());
     }
 
     #[test]
