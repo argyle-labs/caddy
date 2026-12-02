@@ -468,6 +468,7 @@ pub async fn create_route(
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
         warnings.extend(tls.warnings.iter().cloned());
+        warnings.extend(edit.warnings);
         Ok(Planned {
             out: RouteSetReport {
                 dry_run,
