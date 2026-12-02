@@ -183,7 +183,7 @@ systemctl edit caddy-api
 #   [Service]
 #   EnvironmentFile=/etc/caddy/caddy.env
 #   ExecStart=
-#   ExecStart=/usr/bin/caddy run --resume
+#   ExecStart=/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile
 systemctl disable --now caddy
 systemctl enable --now caddy-api
 curl -fsS http://localhost:2019/config/ >/dev/null && orca caddy.status --name <endpoint>
@@ -194,7 +194,7 @@ curl -fsS http://localhost:2019/config/ >/dev/null && orca caddy.status --name <
 - The `ExecStart` override drops `--environ`, which prints the whole environment (including `CF_API_TOKEN`) to the journal at startup. Placeholders such as `{env.CF_API_TOKEN}` survive `adapt` and still resolve from the `EnvironmentFile` (mode `0600`, owned by root).
 - The autosave path follows the service user's home; check it with `systemctl show caddy-api -p User` and `caddy environ` run as that user.
 - **Docker:** set the container command to `caddy run --resume`, keep `/config` (which holds `caddy/autosave.json`) and `/data` on volumes, and pass `CF_API_TOKEN` through `environment:`/an env file. Seed it once with the same `caddy adapt` + `POST /load`, and check `docker exec caddy test -s /config/caddy/autosave.json` before relying on restarts. Rollback is restoring the previous command and Caddyfile mount.
-- `caddy.adopt` does the admin-API half: it makes sure `admin.config.persist` is on, has Caddy write `autosave.json`, and sets `adopted` on the endpoint. It returns the unit change (`ExecStart=caddy run --resume`, no `ExecReload`, archive `/etc/caddy/Caddyfile`) as `required_host_change` for the host's service manager. The admin API exposes no signal for how Caddy was started, so `caddy.route.set`, `caddy.route.create` and `caddy.route.delete` warn whenever the endpoint's `adopted` flag is unset.
+- `caddy.adopt` does the admin-API half: it makes sure `admin.config.persist` is on, has Caddy write `autosave.json`, and sets `adopted` on the endpoint. It returns the unit change (`ExecStart=caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile`, no `ExecReload`) as `required_host_change`, with `autosave_path` (`/var/lib/caddy/.config/caddy/autosave.json`) and `preconditions` (autosave present and non-empty, `EnvironmentFile` still supplies `CF_API_TOKEN`) for the unit seam to check first. The autosave wins when present; the Caddyfile is kept as the fallback so a missing autosave never starts Caddy empty, though it may be stale. The admin API exposes no signal for how Caddy was started, so `caddy.route.set`, `caddy.route.create` and `caddy.route.delete` warn whenever the endpoint's `adopted` flag is unset.
 - After the switch, do not run `caddy reload --config Caddyfile`. `caddy.config.persist` turns `admin.config.persist` back on if it was set to `false`.
 
 ### Reaching the admin API
