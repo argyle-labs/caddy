@@ -225,6 +225,16 @@ fn route_options(route: &Value) -> Option<ProxyOptions> {
     })
 }
 
+fn has_inner_matchers(handle: &Value) -> bool {
+    handle.as_array().into_iter().flatten().any(|h| {
+        h.get("routes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|r| r.get("match").is_some() || r.get("handle").is_some_and(has_inner_matchers))
+    })
+}
+
 // True when build_route can reproduce the handle tree, so replacing it drops nothing.
 fn rebuildable(route: &Value) -> bool {
     let Some(mut handle) = route.get("handle").and_then(Value::as_array) else {
@@ -275,15 +285,20 @@ pub fn create_route(
         let same = route_upstreams(&before).as_deref() == Some(upstreams)
             && route_options(&before).as_ref() == Some(opts);
         if same {
-            let extra = unmanaged_handlers(before.get("handle").unwrap_or(&Value::Null));
-            let warnings = if extra.is_empty() {
-                vec![]
-            } else {
-                vec![format!(
+            let handle = before.get("handle").unwrap_or(&Value::Null);
+            let extra = unmanaged_handlers(handle);
+            let mut warnings = Vec::new();
+            if !extra.is_empty() {
+                warnings.push(format!(
                     "route for {host} has additional handlers not managed by route.create: [{}]",
                     extra.join(", ")
-                )]
-            };
+                ));
+            }
+            if has_inner_matchers(handle) {
+                warnings.push(format!(
+                    "route for {host} applies some handlers conditionally (inner matchers); result may not match the request"
+                ));
+            }
             return Ok(RouteEdit {
                 action: RouteAction::Unchanged,
                 index: i,
@@ -1186,6 +1201,51 @@ pub(crate) mod tests {
                 "route for x.example.com has additional handlers not managed by route.create: [headers]"
             ]
         );
+    }
+
+    #[test]
+    fn create_warns_when_an_unchanged_route_has_inner_matchers() {
+        let warning = |host: &str| {
+            format!(
+                "route for {host} applies some handlers conditionally (inner matchers); result may not match the request"
+            )
+        };
+        let mut cfg = adapted();
+        let before = cfg.clone();
+        let opts = ProxyOptions {
+            streaming: false,
+            max_body_bytes: Some(1073741824),
+        };
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "gitea.scottkey.me",
+            &["10.0.0.20:3000".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(e.warnings, vec![warning("gitea.scottkey.me")]);
+        assert_eq!(cfg, before);
+        let mut cfg = subroute_site(
+            "lan.scottkey.me",
+            json!([
+                { "match": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] } }],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "lan.scottkey.me",
+            &["10.0.0.40:80".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(e.warnings, vec![warning("lan.scottkey.me")]);
     }
 
     #[test]
