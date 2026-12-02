@@ -179,7 +179,8 @@ set -eu
 # 2. Confirm the autosave exists, is non-empty and validates with the service's environment.
 AUTOSAVE=/var/lib/caddy/.config/caddy/autosave.json
 test -s "$AUTOSAVE"
-runuser -u caddy -- sh -c 'set -a; . /etc/caddy/caddy.env; exec caddy validate --config "$1"' sh "$AUTOSAVE"
+( set -a; . /etc/caddy/caddy.env; set +a
+  HOME=/var/lib/caddy runuser -u caddy -- caddy validate --config "$AUTOSAVE" )
 
 # 3. Run from the autosave, without --environ, via a drop-in (the packaged unit file and the Caddyfile stay untouched).
 mkdir -p /etc/systemd/system/caddy.service.d
@@ -202,7 +203,7 @@ orca caddy.adopt --name <endpoint> --confirm-host
 
 - **Rollback:** `rm /etc/systemd/system/caddy.service.d/orca-adopt.conf && systemctl daemon-reload && systemctl restart caddy` brings back the packaged Caddyfile service (the Caddyfile was never moved). Anything orca wrote since the switch is then gone; record it first with `orca caddy.route.list` if you need to re-apply it.
 - The drop-in survives package upgrades that replace `caddy.service`, and the unit keeps its packaged `User=caddy` and `EnvironmentFile=/etc/caddy/caddy.env`.
-- [`caddy validate`](https://caddyserver.com/docs/command-line#caddy-validate) does not touch the running server; it needs `CF_API_TOKEN` in its environment for DNS-01 modules to provision, hence the `EnvironmentFile` load. [`caddy run --resume`](https://caddyserver.com/docs/command-line#caddy-run) starts from the last autosave. Drop-in overrides are described in [Linux service](https://caddyserver.com/docs/running#linux-service).
+- [`caddy validate`](https://caddyserver.com/docs/command-line#caddy-validate) does not touch the running server; it needs `CF_API_TOKEN` in its environment for DNS-01 modules to provision. `caddy.env` is root-only, so the root shell sources it and `runuser -u` (without `-l`) passes that environment to the `caddy` user; `HOME=/var/lib/caddy` makes validate resolve the service's storage and config dirs. [`caddy run --resume`](https://caddyserver.com/docs/command-line#caddy-run) starts from the last autosave. Drop-in overrides are described in [Linux service](https://caddyserver.com/docs/running#linux-service).
 - The `ExecStart` override drops `--environ`, which prints the whole environment (including `CF_API_TOKEN`) to the journal at startup. The autosave keeps runtime placeholders such as `{env.CF_API_TOKEN}`, which still resolve from the `EnvironmentFile` (mode `0600`, owned by root).
 - The autosave path follows the service user's home; check it with `systemctl show caddy -p User` and `caddy environ` run as that user.
 - **Docker:** set the container command to `caddy run --resume`, keep `/config` (which holds `caddy/autosave.json`) and `/data` on volumes, and pass `CF_API_TOKEN` through `environment:`/an env file. Run `orca caddy.adopt --name <endpoint>` first, then check `docker exec caddy test -s /config/caddy/autosave.json` before relying on restarts. Rollback is restoring the previous command and Caddyfile mount.
