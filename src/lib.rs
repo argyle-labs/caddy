@@ -841,7 +841,13 @@ mod tests {
     fn tls_ensure_adds_the_subject_and_automate_in_one_write() {
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
-            let r = block(tools::ensure_tls(&c(), "orca.scottkey.me", false)).unwrap();
+            let r = block(tools::ensure_tls(
+                &c(),
+                "orca.scottkey.me",
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert!(r.changed && r.tls.automate);
         });
         let w = writes(&calls);
@@ -852,18 +858,49 @@ mod tests {
         );
         let calls = fake.serve(|| {
             assert!(
-                !block(tools::ensure_tls(&c(), "orca.scottkey.me", false))
-                    .unwrap()
-                    .changed
+                !block(tools::ensure_tls(
+                    &c(),
+                    "orca.scottkey.me",
+                    false,
+                    tools::Adoption::HostConfirmed
+                ))
+                .unwrap()
+                .changed
             );
         });
         assert!(writes(&calls).is_empty());
         let calls = fake.serve(|| {
-            let r = block(tools::ensure_tls(&c(), "orca.other.example", false)).unwrap();
+            let r = block(tools::ensure_tls(
+                &c(),
+                "orca.other.example",
+                false,
+                tools::Adoption::HostConfirmed,
+            ))
+            .unwrap();
             assert_eq!(r.tls.action, tls::TlsAction::Default);
             assert!(!r.changed && !r.warnings.is_empty());
         });
         assert!(writes(&calls).is_empty());
+    }
+
+    #[test]
+    fn tls_ensure_warns_until_host_confirmed() {
+        use tools::Adoption::*;
+        for (adopted, want) in [
+            (NotAdopted, Some(tools::NOT_ADOPTED)),
+            (HostConfirmed, None),
+        ] {
+            let fake = Fake::new(live(), 0);
+            fake.serve(|| {
+                let r = block(tools::ensure_tls(&c(), "orca.scottkey.me", false, adopted)).unwrap();
+                let adoption: Vec<&String> = r
+                    .warnings
+                    .iter()
+                    .filter(|w| *w == tools::NOT_ADOPTED || *w == tools::HOST_RELOADS_CADDYFILE)
+                    .collect();
+                assert_eq!(adoption.first().map(|w| w.as_str()), want);
+            });
+        }
     }
 
     #[test]
