@@ -143,12 +143,16 @@ pub fn https_server(config: &Value, requested: Option<&str>) -> Result<String> {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .any(|l| l.ends_with(":443"))
+                .any(listens_on_443)
         })
         .map(|(name, _)| name)
         .collect();
     match tls.as_slice() {
         [only] => Ok((*only).clone()),
+        [] if server_names(config).len() > 1 => bail!(
+            "no http server listens on :443 (have: {}); specify --server",
+            join_or_none(&server_names(config))
+        ),
         [] => choose_server(config, None),
         many => bail!(
             "multiple http servers listen on :443 ({}); specify --server",
@@ -157,6 +161,22 @@ pub fn https_server(config: &Value, requested: Option<&str>) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+fn listens_on_443(listen: &str) -> bool {
+    let addr = listen.split_once('/').map_or(listen, |(_, rest)| rest);
+    let port = match addr.rsplit_once(']') {
+        Some((_, rest)) => rest.strip_prefix(':'),
+        None => addr.rsplit_once(':').map(|(_, p)| p),
+    };
+    let Some(port) = port else {
+        return false;
+    };
+    let (lo, hi) = port.split_once('-').unwrap_or((port, port));
+    match (lo.parse::<u16>(), hi.parse::<u16>()) {
+        (Ok(lo), Ok(hi)) => (lo..=hi).contains(&443),
+        _ => false,
     }
 }
 
@@ -862,6 +882,26 @@ mod tests {
         let mut two = split_servers();
         two["apps"]["http"]["servers"]["srv0"]["listen"] = json!([":443"]);
         assert!(https_server(&two, None).is_err());
+    }
+
+    #[test]
+    fn https_server_matches_port_ranges_and_ipv6() {
+        let mut cfg = split_servers();
+        cfg["apps"]["http"]["servers"]["srv1"]["listen"] = json!(["tcp/:443-444"]);
+        assert_eq!(https_server(&cfg, None).unwrap(), "srv1");
+        cfg["apps"]["http"]["servers"]["srv1"]["listen"] = json!(["[::]:443"]);
+        assert_eq!(https_server(&cfg, None).unwrap(), "srv1");
+        assert!(listens_on_443("tcp/[::1]:440-450"));
+        assert!(!listens_on_443("localhost"));
+    }
+
+    #[test]
+    fn https_server_errors_when_none_of_several_listen_on_443() {
+        let mut cfg = split_servers();
+        cfg["apps"]["http"]["servers"]["srv1"]["listen"] = json!([":8443"]);
+        let err = https_server(&cfg, None).unwrap_err().to_string();
+        assert!(err.contains("no http server listens on :443"), "{err}");
+        assert!(err.contains("srv0") && err.contains("srv1"), "{err}");
     }
 
     #[test]
