@@ -819,6 +819,9 @@ pub enum AdoptAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitChange {
     pub unit: String,
+    /// Drop-in override written for `unit`; the packaged unit file is left untouched so
+    /// package upgrades that replace it neither clobber nor are blocked by the change.
+    pub drop_in: String,
     pub exec_start: String,
     /// `None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes.
     pub exec_reload: Option<String>,
@@ -826,11 +829,24 @@ pub struct UnitChange {
     /// Checks the unit seam must pass before applying the change.
     pub preconditions: Vec<String>,
     pub reason: String,
+    pub rollback: UnitRollback,
 }
+
+/// Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitRollback {
+    pub remove: Vec<String>,
+    /// Archived files to move back into place; empty because adoption archives nothing.
+    pub restore: Vec<String>,
+}
+
+pub const ADOPT_DROP_IN: &str = "/etc/systemd/system/caddy.service.d/orca-adopt.conf";
 
 pub fn required_host_change() -> UnitChange {
     UnitChange {
         unit: "caddy.service".to_string(),
+        drop_in: ADOPT_DROP_IN.to_string(),
         exec_start: "caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
             .to_string(),
         exec_reload: None,
@@ -843,6 +859,10 @@ pub fn required_host_change() -> UnitChange {
                  the Caddyfile stays as the fallback when the autosave is missing and may be \
                  stale relative to admin-API changes"
             .to_string(),
+        rollback: UnitRollback {
+            remove: vec![ADOPT_DROP_IN.to_string()],
+            restore: Vec::new(),
+        },
     }
 }
 
