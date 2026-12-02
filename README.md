@@ -191,8 +191,12 @@ ExecReload=
 UNIT
 systemctl daemon-reload
 systemctl restart caddy
-curl -fsS http://localhost:2019/config/ >/dev/null
+systemctl is-active --quiet caddy
+# The admin API comes up shortly after the unit starts.
+i=0; until curl -fsS http://localhost:2019/config/ >/dev/null; do i=$((i+1)); [ "$i" -ge 10 ] && exit 1; sleep 1; done
 ```
+
+The check assumes the admin API listens on `localhost:2019` (Caddy's default `admin.listen`); if it is overridden, use that address.
 
 ```sh
 # 4. On any orca client, once the host is running from the autosave.
