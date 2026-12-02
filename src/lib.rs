@@ -78,7 +78,7 @@ impl ServiceBackend for CaddyBackend {
     }
 }
 
-#[plugin_toolkit::endpoint_resource(plugin = "caddy", skip = "list,detail")]
+#[plugin_toolkit::endpoint_resource(plugin = "caddy", skip = "list,detail,create,update")]
 pub struct CaddyEndpoint {
     pub name: String,
     #[secret]
@@ -883,6 +883,41 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn route_writes_warn_when_live_persist_is_off_even_if_stored_adopted() {
+        let fake = Fake::new(persist_false(), 0);
+        fake.serve(|| {
+            let out = block(tools::create_route(
+                &c(),
+                &create_args("new.scottkey.me", "10.0.0.50:8000"),
+                false,
+                true,
+            ))
+            .unwrap();
+            assert!(
+                out.warnings.contains(&tools::NOT_ADOPTED.to_string()),
+                "{:?}",
+                out.warnings
+            );
+        });
+    }
+
+    #[test]
+    fn create_and_update_reject_an_adopted_field() {
+        let e = serde_json::from_value::<tools::CreateArgs>(
+            json!({"name": "c", "apiKey": KEY, "adopted": true}),
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("unknown field `adopted`"), "{e}");
+        let e = serde_json::from_value::<tools::UpdateArgs>(json!({"name": "c", "adopted": true}))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("unknown field `adopted`"), "{e}");
+        serde_json::from_value::<tools::UpdateArgs>(json!({"name": "c", "enabled": false}))
+            .unwrap();
     }
 
     #[test]
