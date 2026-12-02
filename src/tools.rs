@@ -551,6 +551,20 @@ pub async fn delete_route(
         let Some(existing) = routes::host_route(cfg, &server, &host)?
             .map(|(_, r)| routes::route_upstreams(r).unwrap_or_default())
         else {
+            if args.server.is_none() {
+                let elsewhere: Vec<String> = routes::server_names(cfg)
+                    .into_iter()
+                    .filter(|s| *s != server)
+                    .filter(|s| !matches!(routes::host_route(cfg, s, &host), Ok(None)))
+                    .collect();
+                if !elsewhere.is_empty() {
+                    bail!(
+                        "host '{host}' is not on server '{server}' but is routed on {}; pass \
+                         --server",
+                        elsewhere.join(", ")
+                    );
+                }
+            }
             if !args.ignore_missing {
                 bail!("no reverse-proxy route for host '{host}' on server '{server}'");
             }
