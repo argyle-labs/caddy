@@ -41,7 +41,101 @@ fn entry(row: crate::EndpointRow) -> EndpointEntry {
         name: row.name,
         routes: row.routes,
         enabled: row.enabled,
+        persist_ready: row.persist_ready,
+        host_confirmed: row.host_confirmed,
     }
+}
+
+pub const NOT_ADOPTED: &str = "this Caddy is not adopted: a restart or `caddy reload` of its \
+     Caddyfile discards admin-API changes; run caddy.adopt and apply its required_host_change";
+
+pub const HOST_RELOADS_CADDYFILE: &str = "persistence ready but host still reloads from Caddyfile \
+     — API routes will be lost on reload; apply required_host_change, then run \
+     caddy.adopt --confirm-host";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoption {
+    NotAdopted,
+    PersistReady,
+    HostConfirmed,
+}
+
+impl Adoption {
+    pub fn of(row: &crate::EndpointRow) -> Self {
+        if row.host_confirmed == Some(true) {
+            Adoption::HostConfirmed
+        } else if row.persist_ready == Some(true) {
+            Adoption::PersistReady
+        } else {
+            Adoption::NotAdopted
+        }
+    }
+
+    /// Live `admin.config.persist == false` overrides whatever is stored.
+    pub fn effective(self, config: &Value) -> Self {
+        if config.pointer("/admin/config/persist") == Some(&Value::Bool(false)) {
+            Adoption::NotAdopted
+        } else {
+            self
+        }
+    }
+
+    pub fn warnings(self) -> Vec<String> {
+        match self {
+            Adoption::NotAdopted => vec![NOT_ADOPTED.to_string()],
+            Adoption::PersistReady => vec![HOST_RELOADS_CADDYFILE.to_string()],
+            Adoption::HostConfirmed => vec![],
+        }
+    }
+}
+
+fn adoption(name: &str) -> Result<Adoption> {
+    Ok(Adoption::of(&endpoint_db::require(name)?))
+}
+
+/// A stored adoption the live config contradicts (`persist` turned off since)
+/// is cleared so the warning keeps firing until caddy.adopt runs again.
+fn reconcile_adoption(
+    name: &str,
+    stored: Adoption,
+    effective: Adoption,
+    dry_run: bool,
+    warnings: &mut Vec<String>,
+) {
+    let res = apply_reconcile(name, stored, effective, dry_run);
+    warnings.extend(reconcile_warning(res));
+}
+
+/// The write has already committed, so a failure here must not fail the call.
+fn reconcile_warning(res: Result<()>) -> Option<String> {
+    res.err()
+        .map(|e| format!("config written; failed to update stored adoption state: {e}"))
+}
+
+fn apply_reconcile(name: &str, stored: Adoption, effective: Adoption, dry_run: bool) -> Result<()> {
+    if clears_adoption(stored, effective, dry_run) {
+        let mut row = endpoint_db::require(name)?;
+        if clear_stale_adoption(&mut row, stored) {
+            endpoint_db::update(&row)?;
+        }
+    }
+    Ok(())
+}
+
+fn clears_adoption(stored: Adoption, effective: Adoption, dry_run: bool) -> bool {
+    !dry_run && stored != Adoption::NotAdopted && effective == Adoption::NotAdopted
+}
+
+/// Clears adoption only if the stored row still holds the `adopted` state read
+/// before the write; a caddy.adopt that landed in between keeps its newer state.
+/// Returns whether `row` changed and needs saving.
+pub fn clear_stale_adoption(row: &mut crate::EndpointRow, adopted: Adoption) -> bool {
+    if Adoption::of(row) != adopted || adopted == Adoption::NotAdopted {
+        return false;
+    }
+    row.persist_ready = None;
+    row.host_confirmed = None;
+    true
 }
 
 #[orca_struct(args)]
@@ -97,6 +191,100 @@ pub struct DetailOutput {
 async fn caddy_detail(args: EndpointArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
     Ok(DetailOutput {
         endpoint: entry(endpoint_db::require(&args.name)?),
+    })
+}
+
+#[orca_struct(args)]
+#[orca(deny_unknown)]
+pub struct CreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    #[orca(alias = "api_key")]
+    pub api_key: String,
+    /// Reachable path(s), tried in order. Repeatable: `--route kind=url`
+    /// or a JSON object. e.g. `--route lan=http://10.0.0.5:2019`.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[orca(default)]
+    pub routes: Vec<route::Route>,
+}
+
+/// Register a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
+/// is not settable here; only caddy.adopt records it.
+#[orca_tool(domain = "caddy", verb = "create")]
+async fn caddy_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
+    runtime::validate_endpoint_name(&args.name)?;
+    let row = crate::EndpointRow {
+        name: args.name,
+        api_key: args.api_key,
+        persist_ready: None,
+        host_confirmed: None,
+        routes: route::Routes::from(args.routes),
+        enabled: true,
+    };
+    endpoint_db::insert(&row).map_err(|e| runtime::map_insert_conflict(e, PROVIDER, &row.name))?;
+    if let Err(e) = endpoint_db::store_secrets(&row) {
+        endpoint_db::remove(&row.name).ok();
+        return Err(e);
+    }
+    Ok(DetailOutput {
+        endpoint: entry(row),
+    })
+}
+
+#[orca_struct(args)]
+#[orca(deny_unknown)]
+pub struct UpdateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    #[orca(alias = "api_key")]
+    pub api_key: Option<String>,
+    /// Replace the reachable-path set. Repeatable: `--route kind=url`
+    /// or a JSON object. Omit to leave routes unchanged.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[orca(default)]
+    pub routes: Vec<route::Route>,
+    #[arg(long)]
+    pub enabled: Option<bool>,
+}
+
+#[orca_struct]
+pub struct UpdateOutput {
+    pub endpoint: EndpointEntry,
+    pub applied: Vec<String>,
+}
+
+/// Patch a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
+/// is not settable here; only caddy.adopt records it.
+#[orca_tool(domain = "caddy", verb = "update")]
+async fn caddy_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
+    runtime::validate_endpoint_name(&args.name)?;
+    let mut row = endpoint_db::get(&args.name)?
+        .ok_or_else(|| runtime::missing_row_error(PROVIDER, &args.name))?;
+    let mut applied = Vec::new();
+    if let Some(v) = args.api_key {
+        row.api_key = v;
+        applied.push("api_key".to_string());
+    }
+    if !args.routes.is_empty() {
+        row.routes = route::Routes::from(args.routes);
+        applied.push("routes".to_string());
+    }
+    if let Some(v) = args.enabled {
+        row.enabled = v;
+        applied.push("enabled".to_string());
+    }
+    if applied.is_empty() {
+        bail!("no fields to update; pass at least one flag");
+    }
+    if !endpoint_db::update(&row)? {
+        bail!("update reported no row change for `{}`", row.name);
+    }
+    endpoint_db::store_secrets(&row)?;
+    Ok(UpdateOutput {
+        endpoint: entry(row),
+        applied,
     })
 }
 
@@ -333,7 +521,12 @@ pub struct RouteSetReport {
     pub warnings: Vec<String>,
 }
 
-pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<RouteSetReport> {
+pub async fn set_route(
+    c: &Caddy,
+    args: &RouteSetArgs,
+    dry_run: bool,
+    adopted: Adoption,
+) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
     if upstreams.is_empty() {
@@ -359,25 +552,30 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
-            out: RouteSetReport {
-                dry_run,
-                route: ProxyRoute {
-                    server,
-                    hosts: vec![host.clone()],
-                    upstreams: upstreams.clone(),
-                    nested: false,
+            out: (
+                RouteSetReport {
+                    dry_run,
+                    route: ProxyRoute {
+                        server,
+                        hosts: vec![host.clone()],
+                        upstreams: upstreams.clone(),
+                        nested: false,
+                    },
+                    action: edit.action,
+                    index: edit.index,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
                 },
-                action: edit.action,
-                index: edit.index,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+                effective,
+            ),
             changes,
         })
     })
@@ -401,7 +599,17 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
     dry_run_aware = true
 )]
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
-    set_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    let adopted = adoption(&args.name)?;
+    let (mut report, effective) = set_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
+    Ok(report)
 }
 
 #[orca_struct(args)]
@@ -438,7 +646,8 @@ pub async fn create_route(
     c: &Caddy,
     args: &RouteCreateArgs,
     dry_run: bool,
-) -> Result<RouteSetReport> {
+    adopted: Adoption,
+) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
     if upstreams.is_empty() {
@@ -471,25 +680,30 @@ pub async fn create_route(
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
-            out: RouteSetReport {
-                dry_run,
-                route: ProxyRoute {
-                    server,
-                    hosts: vec![host.clone()],
-                    upstreams: upstreams.clone(),
-                    nested: false,
+            out: (
+                RouteSetReport {
+                    dry_run,
+                    route: ProxyRoute {
+                        server,
+                        hosts: vec![host.clone()],
+                        upstreams: upstreams.clone(),
+                        nested: false,
+                    },
+                    action: edit.action,
+                    index: edit.index,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
                 },
-                action: edit.action,
-                index: edit.index,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+                effective,
+            ),
             changes,
         })
     })
@@ -511,7 +725,17 @@ pub async fn create_route(
     dry_run_aware = true
 )]
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
-    create_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    let adopted = adoption(&args.name)?;
+    let (mut report, effective) = create_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
+    Ok(report)
 }
 
 #[orca_struct(args)]
@@ -548,7 +772,8 @@ pub async fn delete_route(
     c: &Caddy,
     args: &RouteDeleteArgs,
     dry_run: bool,
-) -> Result<RouteDeleteReport> {
+    adopted: Adoption,
+) -> Result<(RouteDeleteReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
@@ -574,31 +799,39 @@ pub async fn delete_route(
             if !args.ignore_missing {
                 bail!("no reverse-proxy route for host '{host}' on server '{server}'");
             }
+            let effective = adopted.effective(cfg);
             return Ok(Planned {
-                out: RouteDeleteReport {
-                    dry_run,
-                    server,
-                    host: host.clone(),
-                    action: RouteAction::Unchanged,
-                    index: None,
-                    changes: vec![],
-                    warnings: config_warnings(cfg),
-                },
+                out: (
+                    RouteDeleteReport {
+                        dry_run,
+                        server,
+                        host: host.clone(),
+                        action: RouteAction::Unchanged,
+                        index: None,
+                        changes: vec![],
+                        warnings: [config_warnings(cfg), effective.warnings()].concat(),
+                    },
+                    effective,
+                ),
                 changes: vec![],
             });
         };
         guard_self(cfg, &base_url, &host, &existing)?;
         let edit = routes::delete_route(cfg, &server, &host)?;
+        let effective = adopted.effective(cfg);
         Ok(Planned {
-            out: RouteDeleteReport {
-                dry_run,
-                server,
-                host: host.clone(),
-                action: edit.action,
-                index: Some(edit.index),
-                changes: edit.changes.clone(),
-                warnings: config_warnings(cfg),
-            },
+            out: (
+                RouteDeleteReport {
+                    dry_run,
+                    server,
+                    host: host.clone(),
+                    action: edit.action,
+                    index: Some(edit.index),
+                    changes: edit.changes.clone(),
+                    warnings: [config_warnings(cfg), effective.warnings()].concat(),
+                },
+                effective,
+            ),
             changes: edit.changes,
         })
     })
@@ -620,7 +853,17 @@ pub async fn delete_route(
     dry_run_aware = true
 )]
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
-    delete_route(&connect(&args.name).await?, &args, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    let adopted = adoption(&args.name)?;
+    let (mut report, effective) = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
+    Ok(report)
 }
 
 #[orca_struct(args)]
@@ -644,20 +887,30 @@ pub struct TlsEnsureReport {
     pub warnings: Vec<String>,
 }
 
-pub async fn ensure_tls(c: &Caddy, host: &str, dry_run: bool) -> Result<TlsEnsureReport> {
+pub async fn ensure_tls(
+    c: &Caddy,
+    host: &str,
+    dry_run: bool,
+    adopted: Adoption,
+) -> Result<(TlsEnsureReport, Adoption)> {
     let host = normalize_host(host)?;
     let planned = commit(c, dry_run, |cfg| {
         let (tls, changes) = tls::apply(cfg, &host, true);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         Ok(Planned {
-            out: TlsEnsureReport {
-                dry_run,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+            out: (
+                TlsEnsureReport {
+                    dry_run,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
+                },
+                effective,
+            ),
             changes,
         })
     })
@@ -679,7 +932,17 @@ pub async fn ensure_tls(c: &Caddy, host: &str, dry_run: bool) -> Result<TlsEnsur
     dry_run_aware = true
 )]
 async fn caddy_tls_ensure(args: TlsEnsureArgs, ctx: &ToolCtx) -> Result<TlsEnsureReport> {
-    ensure_tls(&connect(&args.name).await?, &args.host, ctx.dry_run()).await
+    let c = connect(&args.name).await?;
+    let adopted = adoption(&args.name)?;
+    let (mut report, effective) = ensure_tls(&c, &args.host, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
+    Ok(report)
 }
 
 #[orca_struct]
@@ -744,7 +1007,7 @@ pub struct ReloadReport {
     pub status: Status,
 }
 
-pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
+async fn rewrite(c: &Caddy, dry_run: bool) -> Result<Value> {
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -756,12 +1019,203 @@ pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
                 Err(e) => return Err(e),
             }
         }
-        return Ok(ReloadReport {
-            dry_run,
-            reloaded: !dry_run,
-            status: status(c, &snap.config).await,
-        });
+        return Ok(snap.config);
     }
+}
+
+pub async fn reload(c: &Caddy, dry_run: bool) -> Result<ReloadReport> {
+    let config = rewrite(c, dry_run).await?;
+    Ok(ReloadReport {
+        dry_run,
+        reloaded: !dry_run,
+        status: status(c, &config).await,
+    })
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    plugin_toolkit::serde::Serialize,
+    plugin_toolkit::serde::Deserialize,
+    plugin_toolkit::schemars::JsonSchema,
+)]
+#[serde(crate = "plugin_toolkit::serde")]
+#[schemars(crate = "plugin_toolkit::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptAction {
+    Unchanged,
+    Adopted,
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitChange {
+    pub unit: String,
+    /// Drop-in override written for `unit`; the packaged unit file is left untouched so
+    /// package upgrades that replace it neither clobber nor are blocked by the change.
+    pub drop_in: String,
+    pub exec_start: String,
+    /// `None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes.
+    pub exec_reload: Option<String>,
+    pub autosave_path: String,
+    /// Checks the unit seam must pass before applying the change.
+    pub preconditions: Vec<String>,
+    pub reason: String,
+    pub rollback: UnitRollback,
+}
+
+/// Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitRollback {
+    pub remove: Vec<String>,
+    /// Archived files to move back into place; empty because adoption archives nothing.
+    pub restore: Vec<String>,
+}
+
+pub const ADOPT_DROP_IN: &str = "/etc/systemd/system/caddy.service.d/orca-adopt.conf";
+
+pub fn required_host_change() -> UnitChange {
+    UnitChange {
+        unit: "caddy.service".to_string(),
+        drop_in: ADOPT_DROP_IN.to_string(),
+        exec_start: "/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
+            .to_string(),
+        exec_reload: None,
+        autosave_path: AUTOSAVE.to_string(),
+        preconditions: vec![
+            format!("autosave file exists and is non-empty at {AUTOSAVE}"),
+            "EnvironmentFile still provides CF_API_TOKEN".to_string(),
+            format!("caddy validate --config {AUTOSAVE} passes"),
+        ],
+        reason: "start from the autosave so admin-API changes survive restarts and reloads; \
+                 the Caddyfile is used only when the autosave is missing and may be stale \
+                 relative to admin-API changes; an invalid autosave makes --resume fail to \
+                 start, so it must validate first"
+            .to_string(),
+        rollback: UnitRollback {
+            remove: vec![ADOPT_DROP_IN.to_string()],
+            restore: Vec::new(),
+        },
+    }
+}
+
+#[orca_struct]
+#[derive(Debug, Clone)]
+pub struct AdoptReport {
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub action: AdoptAction,
+    /// `admin.config.persist` in the `GET /config/` snapshot (unset means true).
+    pub persist_before: bool,
+    /// `admin.config.persist` after this call: `persist_before` when `dryRun`, else true.
+    pub persist_after: bool,
+    pub autosave: String,
+    pub changes: Vec<Change>,
+    pub required_host_change: UnitChange,
+    pub warnings: Vec<String>,
+}
+
+pub const AUTOSAVE: &str = "/var/lib/caddy/.config/caddy/autosave.json";
+
+#[orca_struct(args)]
+pub struct AdoptArgs {
+    /// Registered caddy endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Record that the host unit now starts with `--resume` and no longer
+    /// reloads the Caddyfile; route writes stop warning.
+    #[arg(long)]
+    #[serde(default)]
+    pub confirm_host: bool,
+}
+
+pub const CONFIRM_HOST_ORDER: &str =
+    "run caddy.adopt first, apply required_host_change, then caddy.adopt --confirm-host";
+
+pub async fn adopt(
+    c: &Caddy,
+    persist_ready: bool,
+    confirm_host: bool,
+    dry_run: bool,
+) -> Result<AdoptReport> {
+    if confirm_host && !persist_ready {
+        bail!("{CONFIRM_HOST_ORDER}");
+    }
+    let p = persist(c, dry_run || confirm_host).await?;
+    // A persist flip in the same call would stamp host_confirmed over an
+    // autosave the restarted unit never resumed from.
+    if confirm_host && p.changed {
+        bail!("{CONFIRM_HOST_ORDER}");
+    }
+    let mut warnings = p.warnings;
+    if !confirm_host {
+        warnings.push(HOST_RELOADS_CADDYFILE.to_string());
+    }
+    Ok(AdoptReport {
+        dry_run,
+        action: if p.changed || !persist_ready {
+            AdoptAction::Adopted
+        } else {
+            AdoptAction::Unchanged
+        },
+        persist_before: !p.changed,
+        persist_after: !dry_run || !p.changed,
+        autosave: AUTOSAVE.to_string(),
+        changes: p.changes,
+        required_host_change: required_host_change(),
+        warnings,
+    })
+}
+
+/// Make the admin API this Caddy's source of truth: turn `admin.config.persist`
+/// back on if it is `false` (`PATCH /config/admin`), then mark the endpoint
+/// persist-ready. With persist already on, no writes are made. The unit change
+/// that makes Caddy start from the autosave is returned as `required_host_change` for the host's service
+/// manager to apply; until a `--confirm-host` run records it applied, route
+/// writes warn that a host reload discards API routes. `dryRun` reads and
+/// plans without writing or recording anything.
+#[orca_tool(
+    domain = "caddy",
+    verb = "adopt",
+    role = "admin",
+    execute_gated = false,
+    dry_run_aware = true
+)]
+async fn caddy_adopt(args: AdoptArgs, ctx: &ToolCtx) -> Result<AdoptReport> {
+    let c = connect(&args.name).await?;
+    let persist_ready = endpoint_db::require(&args.name)?.persist_ready == Some(true);
+    let report = adopt(&c, persist_ready, args.confirm_host, ctx.dry_run()).await?;
+    save_adoption(&args.name, args.confirm_host, report.dry_run)?;
+    Ok(report)
+}
+
+/// Re-reads the row so edits landing during the adopt round trip survive.
+/// Skips the enabled check: the Caddy writes already landed, so a disable
+/// mid-adopt must not drop the adoption record.
+fn save_adoption(name: &str, confirm_host: bool, dry_run: bool) -> Result<()> {
+    let mut row =
+        endpoint_db::get(name)?.ok_or_else(|| runtime::missing_row_error(PROVIDER, name))?;
+    if record_adoption(&mut row, confirm_host, dry_run) {
+        endpoint_db::update(&row)?;
+    }
+    Ok(())
+}
+
+/// Returns whether `row` changed and needs saving.
+pub fn record_adoption(row: &mut crate::EndpointRow, confirm_host: bool, dry_run: bool) -> bool {
+    if dry_run {
+        return false;
+    }
+    let before = (row.persist_ready, row.host_confirmed);
+    row.persist_ready = Some(true);
+    if confirm_host {
+        row.host_confirmed = Some(true);
+    }
+    (row.persist_ready, row.host_confirmed) != before
 }
 
 /// Reload the running config unchanged: `GET /config/`, then `POST /config/`
@@ -789,9 +1243,37 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconcile_failure_becomes_warning() {
+        assert_eq!(super::reconcile_warning(Ok(())), None);
+        let w =
+            super::reconcile_warning(Err(plugin_toolkit::anyhow::anyhow!("db locked"))).unwrap();
+        assert_eq!(
+            w,
+            "config written; failed to update stored adoption state: db locked"
+        );
+    }
+
     use super::*;
 
-    const WRITES: [&str; 6] = [
+    #[test]
+    fn reconcile_clears_when_effective_not_adopted() {
+        use Adoption::*;
+        assert!(clears_adoption(PersistReady, NotAdopted, false));
+        assert!(clears_adoption(HostConfirmed, NotAdopted, false));
+        assert!(!clears_adoption(HostConfirmed, NotAdopted, true));
+    }
+
+    #[test]
+    fn reconcile_unchanged_when_effective_matches() {
+        use Adoption::*;
+        for a in [NotAdopted, PersistReady, HostConfirmed] {
+            assert!(!clears_adoption(a, a, false));
+        }
+    }
+
+    const WRITES: [&str; 7] = [
+        "caddy.adopt",
         "caddy.reload",
         "caddy.route.create",
         "caddy.route.set",
@@ -815,7 +1297,8 @@ mod tests {
         let e = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(create_route(&c, &args, true))
+            .block_on(create_route(&c, &args, true, Adoption::HostConfirmed))
+            .map(|(r, _)| r)
             .unwrap_err()
             .to_string();
         assert!(e.contains("max_body_bytes"), "{e}");
@@ -849,6 +1332,10 @@ mod tests {
             assert_eq!(role(n), Some("admin"), "{n}");
             assert!(aware.contains(&n), "{n}");
         }
+        for n in ["caddy.create", "caddy.update"] {
+            assert_eq!(role(n), Some("admin"), "{n}");
+            assert!(!aware.contains(&n), "{n}");
+        }
         let gated = plugin_toolkit::dispatch::execute_gated_names();
         assert!(WRITES.iter().all(|n| !gated.contains(n)));
     }
@@ -868,6 +1355,18 @@ mod tests {
         }
         let e = normalize_host("bücher.example").unwrap_err().to_string();
         assert!(e.contains("punycode"), "{e}");
+    }
+
+    #[test]
+    fn required_host_change_uses_absolute_binary_and_validates_autosave() {
+        let c = required_host_change();
+        assert_eq!(
+            c.exec_start,
+            "/usr/bin/caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
+        );
+        assert!(c
+            .preconditions
+            .contains(&format!("caddy validate --config {AUTOSAVE} passes")));
     }
 
     #[test]
@@ -962,5 +1461,335 @@ mod tests {
         assert!(config_warnings(&json!({})).is_empty());
         let w = config_warnings(&json!({"admin": {"config": {"load": {"module": "http"}}}}));
         assert!(w[0].contains("admin.config.load"), "{w:?}");
+    }
+
+    use plugin_toolkit::serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Db {
+        rows: Vec<Value>,
+        secrets: Vec<(String, String)>,
+        ops: Vec<String>,
+        fail_insert: Option<String>,
+        fail_secret_set: bool,
+        update_misses: bool,
+    }
+
+    fn text(row: &Value, col: &str) -> String {
+        row[col]["v"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn with_db<T>(db: &Arc<Mutex<Db>>, f: impl FnOnce() -> T) -> T {
+        let db = db.clone();
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |cap: &str, req: &str| {
+                let req: Value = plugin_toolkit::serde_json::from_str(req).unwrap();
+                let mut db = db.lock().unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                db.ops.push(format!("{cap}:{op}"));
+                match (cap, op.as_str()) {
+                    ("db.op", "list") => Ok(json!({"rows": db.rows}).to_string()),
+                    ("db.op", "insert") => {
+                        if let Some(e) = db.fail_insert.clone() {
+                            return Err(e);
+                        }
+                        db.rows.push(req["row"].clone());
+                        Ok(json!({"affected": 1}).to_string())
+                    }
+                    ("db.op", "update") => {
+                        let id = text(&req["row"], "id");
+                        let misses = db.update_misses;
+                        let hit = db.rows.iter_mut().find(|r| text(r, "id") == id);
+                        match hit {
+                            Some(r) if !misses => {
+                                *r = req["row"].clone();
+                                Ok(json!({"affected": 1}).to_string())
+                            }
+                            _ => Ok(json!({"affected": 0}).to_string()),
+                        }
+                    }
+                    ("db.op", "delete") => {
+                        let key = req["key"].as_str().unwrap().to_string();
+                        let before = db.rows.len();
+                        db.rows.retain(|r| text(r, "id") != key);
+                        Ok(json!({"affected": before - db.rows.len()}).to_string())
+                    }
+                    ("secret.op", "set") => {
+                        if db.fail_secret_set {
+                            return Err("secret store offline".into());
+                        }
+                        let kv = (
+                            req["name"].as_str().unwrap().to_string(),
+                            req["value"].as_str().unwrap().to_string(),
+                        );
+                        db.secrets.push(kv);
+                        Ok(json!({}).to_string())
+                    }
+                    ("secret.op", "delete") => Ok(json!({"found": true}).to_string()),
+                    _ => Err(format!("unexpected {cap}:{op}")),
+                }
+            }),
+            f,
+        )
+    }
+
+    fn ctx() -> ToolCtx {
+        let cfg = Arc::new(plugin_toolkit::contract::config::Config::load().unwrap());
+        ToolCtx::new(cfg)
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn create_args() -> CreateArgs {
+        CreateArgs {
+            name: "edge".into(),
+            api_key: "k1".into(),
+            routes: vec![],
+        }
+    }
+
+    fn update_args() -> UpdateArgs {
+        UpdateArgs {
+            name: "edge".into(),
+            api_key: None,
+            routes: vec![],
+            enabled: None,
+        }
+    }
+
+    fn seeded() -> Arc<Mutex<Db>> {
+        let db = Arc::new(Mutex::new(Db::default()));
+        with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).ok().unwrap()
+        });
+        db.lock().unwrap().ops.clear();
+        db
+    }
+
+    fn adopted_db() -> Arc<Mutex<Db>> {
+        let db = seeded();
+        with_db(&db, || {
+            let mut row = endpoint_db::require("edge").unwrap();
+            row.persist_ready = Some(true);
+            row.host_confirmed = Some(true);
+            assert!(endpoint_db::update(&row).unwrap());
+        });
+        db.lock().unwrap().ops.clear();
+        db
+    }
+
+    #[test]
+    fn create_stores_row_and_secret_without_adoption() {
+        let db = Arc::new(Mutex::new(Db::default()));
+        let out = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).ok().unwrap()
+        });
+        assert_eq!(out.endpoint.name, "edge");
+        assert!(out.endpoint.enabled);
+        assert_eq!(out.endpoint.persist_ready, None);
+        assert_eq!(out.endpoint.host_confirmed, None);
+        let db = db.lock().unwrap();
+        assert_eq!(db.rows.len(), 1);
+        assert_eq!(db.secrets.len(), 1);
+        assert!(db.secrets[0].0.ends_with("api_key"), "{:?}", db.secrets);
+        assert_eq!(db.secrets[0].1, "k1");
+    }
+
+    #[test]
+    fn create_maps_duplicate_name_to_conflict() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_insert: Some(
+                "UNIQUE constraint failed: endpoints.provider, endpoints.name".into(),
+            ),
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        let e = format!("{e:#}");
+        assert!(e.contains("caddy endpoint 'edge' already exists"), "{e}");
+        assert!(e.contains("caddy.update"), "{e}");
+        assert!(db.lock().unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn create_passes_through_other_insert_errors() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_insert: Some("disk full".into()),
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        let e = format!("{e:#}");
+        assert!(e.contains("disk full"), "{e}");
+        assert!(!e.contains("already exists"), "{e}");
+    }
+
+    #[test]
+    fn create_rolls_back_row_when_secret_store_fails() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_secret_set: true,
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        assert!(format!("{e:#}").contains("secret store offline"), "{e:#}");
+        let db = db.lock().unwrap();
+        assert!(db.rows.is_empty(), "row left behind: {:?}", db.rows);
+        assert!(db.ops.iter().any(|o| o == "db.op:delete"), "{:?}", db.ops);
+    }
+
+    #[test]
+    fn update_reports_applied_fields_in_order() {
+        let db = seeded();
+        let args = UpdateArgs {
+            api_key: Some("k2".into()),
+            routes: vec![route::parse_route("lan=http://10.0.0.5:2019").unwrap()],
+            enabled: Some(false),
+            ..update_args()
+        };
+        let out = with_db(&db, || run(caddy_update(args, &ctx())).ok().unwrap());
+        assert_eq!(out.applied, ["api_key", "routes", "enabled"]);
+        assert!(!out.endpoint.enabled);
+        assert_eq!(out.endpoint.routes.len(), 1);
+        let db = db.lock().unwrap();
+        assert_eq!(db.secrets.last().unwrap().1, "k2");
+    }
+
+    #[test]
+    fn update_applies_only_given_fields() {
+        let db = seeded();
+        let args = UpdateArgs {
+            enabled: Some(false),
+            ..update_args()
+        };
+        let out = with_db(&db, || run(caddy_update(args, &ctx())).ok().unwrap());
+        assert_eq!(out.applied, ["enabled"]);
+    }
+
+    #[test]
+    fn update_without_fields_is_an_error() {
+        let db = seeded();
+        let e = with_db(&db, || {
+            run(caddy_update(update_args(), &ctx())).err().unwrap()
+        });
+        assert!(e.to_string().contains("no fields to update"), "{e}");
+        assert!(!db.lock().unwrap().ops.iter().any(|o| o == "db.op:update"));
+    }
+
+    #[test]
+    fn update_errors_when_no_row_changes() {
+        let db = seeded();
+        db.lock().unwrap().update_misses = true;
+        let args = UpdateArgs {
+            enabled: Some(false),
+            ..update_args()
+        };
+        let e = with_db(&db, || run(caddy_update(args, &ctx())).err().unwrap());
+        assert!(e.to_string().contains("no row change for `edge`"), "{e}");
+        assert!(!db.lock().unwrap().ops.iter().any(|o| o == "secret.op:set"));
+    }
+
+    #[test]
+    fn save_adoption_keeps_fields_changed_during_adopt() {
+        let db = seeded();
+        with_db(&db, || {
+            let args = UpdateArgs {
+                routes: vec![route::parse_route("lan=http://10.0.0.5:2019").unwrap()],
+                ..update_args()
+            };
+            run(caddy_update(args, &ctx())).ok().unwrap();
+            save_adoption("edge", true, false).unwrap();
+            let row = endpoint_db::require("edge").unwrap();
+            assert_eq!(row.routes.len(), 1);
+            assert_eq!(row.persist_ready, Some(true));
+            assert_eq!(row.host_confirmed, Some(true));
+        });
+    }
+
+    #[test]
+    fn save_adoption_records_state_when_disabled_mid_adopt() {
+        let db = seeded();
+        with_db(&db, || {
+            let args = UpdateArgs {
+                enabled: Some(false),
+                ..update_args()
+            };
+            run(caddy_update(args, &ctx())).ok().unwrap();
+            save_adoption("edge", true, false).unwrap();
+            let row = endpoint_db::get("edge").unwrap().unwrap();
+            assert!(!row.enabled);
+            assert_eq!(row.persist_ready, Some(true));
+            assert_eq!(row.host_confirmed, Some(true));
+        });
+    }
+
+    #[test]
+    fn reconcile_clears_contradicted_adoption() {
+        let db = adopted_db();
+        with_db(&db, || {
+            let mut w = Vec::new();
+            reconcile_adoption(
+                "edge",
+                Adoption::HostConfirmed,
+                Adoption::NotAdopted,
+                false,
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
+            let row = endpoint_db::require("edge").unwrap();
+            assert_eq!(row.persist_ready, None);
+            assert_eq!(row.host_confirmed, None);
+        });
+    }
+
+    #[test]
+    fn reconcile_keeps_adoption_on_dry_run() {
+        let db = adopted_db();
+        with_db(&db, || {
+            let mut w = Vec::new();
+            reconcile_adoption(
+                "edge",
+                Adoption::HostConfirmed,
+                Adoption::NotAdopted,
+                true,
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
+        });
+        assert!(db.lock().unwrap().ops.is_empty());
+    }
+
+    #[test]
+    fn reconcile_keeps_when_stored_not_adopted_or_effective_adopted() {
+        let db = adopted_db();
+        with_db(&db, || {
+            let mut w = Vec::new();
+            reconcile_adoption(
+                "edge",
+                Adoption::NotAdopted,
+                Adoption::NotAdopted,
+                false,
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
+            reconcile_adoption(
+                "edge",
+                Adoption::PersistReady,
+                Adoption::PersistReady,
+                false,
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
+        });
+        assert!(db.lock().unwrap().ops.is_empty());
     }
 }
