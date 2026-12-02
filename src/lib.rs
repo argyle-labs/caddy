@@ -982,6 +982,39 @@ mod tests {
     }
 
     #[test]
+    fn adopt_confirm_host_refuses_when_never_adopted() {
+        let fake = Fake::new(persist_false(), 0);
+        let calls = fake.serve(|| {
+            let e = block(tools::adopt(&c(), false, true, false)).unwrap_err();
+            assert_eq!(e.to_string(), tools::CONFIRM_HOST_ORDER);
+        });
+        assert!(writes(&calls).is_empty(), "{calls:?}");
+        assert_eq!(fake.config(), persist_false());
+    }
+
+    #[test]
+    fn adopt_confirm_host_refuses_when_live_persist_is_off() {
+        let fake = Fake::new(persist_false(), 0);
+        let calls = fake.serve(|| {
+            let e = block(tools::adopt(&c(), true, true, false)).unwrap_err();
+            assert_eq!(e.to_string(), tools::CONFIRM_HOST_ORDER);
+        });
+        assert!(writes(&calls).is_empty(), "{calls:?}");
+        assert_eq!(fake.config(), persist_false());
+    }
+
+    #[test]
+    fn adopt_confirm_host_succeeds_after_adopt_with_persist_on() {
+        let fake = Fake::new(live(), 0);
+        let calls = fake.serve(|| {
+            let r = block(tools::adopt(&c(), true, true, false)).unwrap();
+            assert_eq!(r.action, tools::AdoptAction::Unchanged);
+            assert!(r.persist_before && r.persist_after && r.changes.is_empty());
+        });
+        assert!(writes(&calls).is_empty(), "{calls:?}");
+    }
+
+    #[test]
     fn adopt_warns_of_host_reload_until_confirmed() {
         for confirm in [false, true] {
             let fake = Fake::new(live(), 0);
