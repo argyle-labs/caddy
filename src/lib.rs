@@ -862,7 +862,8 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
-            .unwrap();
+            .unwrap()
+            .0;
             assert!(r.changed && r.tls.automate);
         });
         let w = writes(&calls);
@@ -880,6 +881,7 @@ mod tests {
                     tools::Adoption::HostConfirmed
                 ))
                 .unwrap()
+                .0
                 .changed
             );
         });
@@ -891,7 +893,8 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
-            .unwrap();
+            .unwrap()
+            .0;
             assert_eq!(r.tls.action, tls::TlsAction::Default);
             assert!(!r.changed && !r.warnings.is_empty());
         });
@@ -907,7 +910,9 @@ mod tests {
         ] {
             let fake = Fake::new(live(), 0);
             fake.serve(|| {
-                let r = block(tools::ensure_tls(&c(), "orca.scottkey.me", false, adopted)).unwrap();
+                let r = block(tools::ensure_tls(&c(), "orca.scottkey.me", false, adopted))
+                    .unwrap()
+                    .0;
                 let adoption: Vec<&String> = r
                     .warnings
                     .iter()

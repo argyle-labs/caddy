@@ -100,7 +100,19 @@ fn reconcile_adoption(
     stored: Adoption,
     effective: Adoption,
     dry_run: bool,
-) -> Result<()> {
+    warnings: &mut Vec<String>,
+) {
+    let res = apply_reconcile(name, stored, effective, dry_run);
+    warnings.extend(reconcile_warning(res));
+}
+
+/// The write has already committed, so a failure here must not fail the call.
+fn reconcile_warning(res: Result<()>) -> Option<String> {
+    res.err()
+        .map(|e| format!("config written; failed to update stored adoption state: {e}"))
+}
+
+fn apply_reconcile(name: &str, stored: Adoption, effective: Adoption, dry_run: bool) -> Result<()> {
     if clears_adoption(stored, effective, dry_run) {
         let mut row = endpoint_db::require(name)?;
         row.persist_ready = None;
@@ -577,8 +589,14 @@ pub async fn set_route(
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let (report, effective) = set_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
+    let (mut report, effective) = set_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
     Ok(report)
 }
 
@@ -697,8 +715,14 @@ pub async fn create_route(
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let (report, effective) = create_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
+    let (mut report, effective) = create_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
     Ok(report)
 }
 
@@ -819,8 +843,14 @@ pub async fn delete_route(
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let (report, effective) = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
+    let (mut report, effective) = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
     Ok(report)
 }
 
@@ -850,21 +880,25 @@ pub async fn ensure_tls(
     host: &str,
     dry_run: bool,
     adopted: Adoption,
-) -> Result<TlsEnsureReport> {
+) -> Result<(TlsEnsureReport, Adoption)> {
     let host = normalize_host(host)?;
     let planned = commit(c, dry_run, |cfg| {
         let (tls, changes) = tls::apply(cfg, &host, true);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
-        warnings.extend(adopted.effective(cfg).warnings());
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         Ok(Planned {
-            out: TlsEnsureReport {
-                dry_run,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+            out: (
+                TlsEnsureReport {
+                    dry_run,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
+                },
+                effective,
+            ),
             changes,
         })
     })
@@ -888,8 +922,14 @@ pub async fn ensure_tls(
 async fn caddy_tls_ensure(args: TlsEnsureArgs, ctx: &ToolCtx) -> Result<TlsEnsureReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = ensure_tls(&c, &args.host, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let (mut report, effective) = ensure_tls(&c, &args.host, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(
+        &args.name,
+        adopted,
+        effective,
+        report.dry_run,
+        &mut report.warnings,
+    );
     Ok(report)
 }
 
@@ -1181,6 +1221,17 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconcile_failure_becomes_warning() {
+        assert_eq!(super::reconcile_warning(Ok(())), None);
+        let w =
+            super::reconcile_warning(Err(plugin_toolkit::anyhow::anyhow!("db locked"))).unwrap();
+        assert_eq!(
+            w,
+            "config written; failed to update stored adoption state: db locked"
+        );
+    }
+
     use super::*;
 
     #[test]
