@@ -1092,8 +1092,9 @@ pub fn required_host_change() -> UnitChange {
             format!("caddy validate --config {AUTOSAVE} passes"),
         ],
         reason: "start from the autosave so admin-API changes survive restarts and reloads; \
-                 the Caddyfile stays as the fallback when the autosave is missing and may be \
-                 stale relative to admin-API changes"
+                 the Caddyfile is used only when the autosave is missing and may be stale \
+                 relative to admin-API changes; an invalid autosave makes --resume fail to \
+                 start, so it must validate first"
             .to_string(),
         rollback: UnitRollback {
             remove: vec![ADOPT_DROP_IN.to_string()],
@@ -1692,13 +1693,15 @@ mod tests {
     fn reconcile_clears_contradicted_adoption() {
         let db = adopted_db();
         with_db(&db, || {
+            let mut w = Vec::new();
             reconcile_adoption(
                 "edge",
                 Adoption::HostConfirmed,
+                Adoption::NotAdopted,
                 false,
-                &[NOT_ADOPTED.to_string()],
-            )
-            .unwrap();
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
             let row = endpoint_db::require("edge").unwrap();
             assert_eq!(row.persist_ready, None);
             assert_eq!(row.host_confirmed, None);
@@ -1709,29 +1712,40 @@ mod tests {
     fn reconcile_keeps_adoption_on_dry_run() {
         let db = adopted_db();
         with_db(&db, || {
+            let mut w = Vec::new();
             reconcile_adoption(
                 "edge",
                 Adoption::HostConfirmed,
+                Adoption::NotAdopted,
                 true,
-                &[NOT_ADOPTED.to_string()],
-            )
-            .unwrap();
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
         });
         assert!(db.lock().unwrap().ops.is_empty());
     }
 
     #[test]
-    fn reconcile_keeps_when_stored_not_adopted_or_no_warning() {
+    fn reconcile_keeps_when_stored_not_adopted_or_effective_adopted() {
         let db = adopted_db();
         with_db(&db, || {
+            let mut w = Vec::new();
             reconcile_adoption(
                 "edge",
                 Adoption::NotAdopted,
+                Adoption::NotAdopted,
                 false,
-                &[NOT_ADOPTED.to_string()],
-            )
-            .unwrap();
-            reconcile_adoption("edge", Adoption::PersistReady, false, &[]).unwrap();
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
+            reconcile_adoption(
+                "edge",
+                Adoption::PersistReady,
+                Adoption::PersistReady,
+                false,
+                &mut w,
+            );
+            assert!(w.is_empty(), "{w:?}");
         });
         assert!(db.lock().unwrap().ops.is_empty());
     }
