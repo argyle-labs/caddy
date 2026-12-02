@@ -648,8 +648,36 @@ mod tests {
         let calls = fake.serve(|| {
             let r = block(tools::delete_route(&c(), &args, false)).unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
+            assert_eq!(r.index, None);
         });
         assert!(writes(&calls).is_empty());
+    }
+
+    #[test]
+    fn route_set_reports_insertion_warnings() {
+        let mut cfg = live();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"] = json!([
+            { "handle": [
+                { "handler": "subroute", "routes": [
+                    { "match": [{ "path": ["/api/*"] }],
+                      "handle": [{ "handler": "reverse_proxy",
+                                   "upstreams": [{ "dial": "10.0.0.30:80" }] }] }
+                ]}
+            ]}
+        ]);
+        let fake = Fake::new(cfg, 0);
+        fake.serve(|| {
+            let r = block(tools::set_route(&c(), &set_args(), false)).unwrap();
+            assert_eq!(r.index, 1);
+            assert!(
+                r.warnings
+                    .iter()
+                    .any(|w| w
+                        == "route 0 conditionally handles all hosts; new route placed after it"),
+                "{:?}",
+                r.warnings
+            );
+        });
     }
 
     #[test]

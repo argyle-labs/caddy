@@ -361,6 +361,7 @@ pub async fn set_route(c: &Caddy, args: &RouteSetArgs, dry_run: bool) -> Result<
         changes.extend(edit.changes);
         let mut warnings = config_warnings(cfg);
         warnings.extend(tls.warnings.iter().cloned());
+        warnings.extend(edit.warnings);
         Ok(Planned {
             out: RouteSetReport {
                 dry_run,
@@ -416,7 +417,7 @@ pub struct RouteCreateArgs {
     /// Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
     pub upstream: Vec<String>,
-    /// Http server to edit; defaults to the one listening on :443.
+    /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
     pub server: Option<String>,
     /// Flush responses immediately (`flush_interval: -1`), for SSE and other
@@ -521,7 +522,7 @@ pub struct RouteDeleteArgs {
     /// Hostname whose reverse-proxy route to remove.
     #[arg(long)]
     pub host: String,
-    /// Http server to edit; defaults to the one listening on :443.
+    /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
     pub server: Option<String>,
     /// Succeed without changes when no route exists for the host.
@@ -538,7 +539,7 @@ pub struct RouteDeleteReport {
     pub server: String,
     pub host: String,
     pub action: RouteAction,
-    pub index: usize,
+    pub index: Option<usize>,
     pub changes: Vec<Change>,
     pub warnings: Vec<String>,
 }
@@ -579,7 +580,7 @@ pub async fn delete_route(
                     server,
                     host: host.clone(),
                     action: RouteAction::Unchanged,
-                    index: 0,
+                    index: None,
                     changes: vec![],
                     warnings: config_warnings(cfg),
                 },
@@ -594,7 +595,7 @@ pub async fn delete_route(
                 server,
                 host: host.clone(),
                 action: edit.action,
-                index: edit.index,
+                index: Some(edit.index),
                 changes: edit.changes.clone(),
                 warnings: config_warnings(cfg),
             },

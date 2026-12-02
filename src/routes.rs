@@ -131,6 +131,7 @@ pub fn choose_server(config: &Value, requested: Option<&str>) -> Result<String> 
     }
 }
 
+/// Server to edit: `requested`, else the one listening on :443, else the sole server.
 pub fn https_server(config: &Value, requested: Option<&str>) -> Result<String> {
     if requested.is_some() {
         return choose_server(config, requested);
@@ -225,6 +226,16 @@ fn route_options(route: &Value) -> Option<ProxyOptions> {
     })
 }
 
+fn has_inner_matchers(handle: &Value) -> bool {
+    handle.as_array().into_iter().flatten().any(|h| {
+        h.get("routes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|r| has_matchers(r) || r.get("handle").is_some_and(has_inner_matchers))
+    })
+}
+
 // True when build_route can reproduce the handle tree, so replacing it drops nothing.
 fn rebuildable(route: &Value) -> bool {
     let Some(mut handle) = route.get("handle").and_then(Value::as_array) else {
@@ -275,15 +286,20 @@ pub fn create_route(
         let same = route_upstreams(&before).as_deref() == Some(upstreams)
             && route_options(&before).as_ref() == Some(opts);
         if same {
-            let extra = unmanaged_handlers(before.get("handle").unwrap_or(&Value::Null));
-            let warnings = if extra.is_empty() {
-                vec![]
-            } else {
-                vec![format!(
+            let handle = before.get("handle").unwrap_or(&Value::Null);
+            let extra = unmanaged_handlers(handle);
+            let mut warnings = Vec::new();
+            if !extra.is_empty() {
+                warnings.push(format!(
                     "route for {host} has additional handlers not managed by route.create: [{}]",
                     extra.join(", ")
-                )]
-            };
+                ));
+            }
+            if has_inner_matchers(handle) {
+                warnings.push(format!(
+                    "route for {host} applies some handlers conditionally (inner matchers); result may not match the request"
+                ));
+            }
             return Ok(RouteEdit {
                 action: RouteAction::Unchanged,
                 index: i,
@@ -319,16 +335,13 @@ pub fn create_route(
             warnings: vec![],
         });
     }
-    let at = routes
-        .iter()
-        .position(|r| shadows(r, host))
-        .unwrap_or(routes.len());
+    let (at, warnings) = insertion_point(routes, host);
     routes.insert(at, route.clone());
     Ok(RouteEdit {
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -426,10 +439,7 @@ pub fn upsert_route(
             warnings: vec![],
         });
     }
-    let at = routes
-        .iter()
-        .position(|r| shadows(r, host))
-        .unwrap_or(routes.len());
+    let (at, warnings) = insertion_point(routes, host);
     let route = json!({
         "match": [{ "host": [host] }],
         "handle": [{ "handler": "reverse_proxy", "upstreams": dials }],
@@ -440,7 +450,7 @@ pub fn upsert_route(
         action: RouteAction::Inserted,
         index: at,
         changes: vec![Change::new(format!("{pointer}/{at}"), None, Some(route))],
-        warnings: vec![],
+        warnings,
     })
 }
 
@@ -637,14 +647,61 @@ fn other_hosts(route: &Value, host: &str) -> Vec<String> {
         .collect()
 }
 
+fn has_matchers(route: &Value) -> bool {
+    route
+        .get("match")
+        .and_then(Value::as_array)
+        .is_some_and(|ms| !ms.is_empty())
+}
+
+/// With `conditional`, inner subroute matchers are ignored; otherwise only matcher-less inner routes count.
+fn writes_response(route: &Value, conditional: bool) -> bool {
+    route
+        .get("handle")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|h| match h.get("handler").and_then(Value::as_str) {
+            Some("reverse_proxy" | "static_response" | "file_server" | "error") => true,
+            Some("subroute") => h
+                .get("routes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|r| (conditional || !has_matchers(r)) && writes_response(r, conditional)),
+            _ => false,
+        })
+}
+
+fn insertion_point(routes: &[Value], host: &str) -> (usize, Vec<String>) {
+    let at = routes
+        .iter()
+        .position(|r| shadows(r, host))
+        .unwrap_or(routes.len());
+    let warnings = routes[..at]
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !has_matchers(r)
+                && r.get("terminal").and_then(Value::as_bool) != Some(true)
+                && writes_response(r, true)
+        })
+        .map(|(i, _)| {
+            format!("route {i} conditionally handles all hosts; new route placed after it")
+        })
+        .collect();
+    (at, warnings)
+}
+
 fn shadows(route: &Value, host: &str) -> bool {
-    if route.get("terminal").and_then(Value::as_bool) != Some(true) {
-        return false;
-    }
     let matchers = route
         .get("match")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    // A matcher-less route that writes a response ends the chain for every host even without `terminal`.
+    if route.get("terminal").and_then(Value::as_bool) != Some(true) {
+        return matchers.is_empty() && writes_response(route, false);
+    }
     matchers.is_empty()
         || matchers.iter().any(|m| {
             m.as_object().is_some_and(|o| {
@@ -932,6 +989,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn non_terminal_matcherless_proxy_catch_all_shadows() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"handle": [{"handler": "subroute", "routes": [
+                    {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
+                ]}]}),
+            );
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
+    }
+
+    #[test]
+    fn non_terminal_route_with_conditional_proxy_does_not_shadow() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"] = json!([
+            {"handle": [
+                {"handler": "headers"},
+                {"handler": "subroute", "routes": [
+                    {"match": [{"path": ["/api/*"]}],
+                     "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
+                ]}
+            ]}
+        ]);
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
+        assert_eq!(
+            e.warnings,
+            vec!["route 0 conditionally handles all hosts; new route placed after it"]
+        );
+    }
+
+    #[test]
+    fn non_terminal_matcherless_error_route_shadows() {
+        let mut cfg = sample();
+        cfg["apps"]["http"]["servers"]["srv0"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"handle": [{"handler": "error", "status_code": 503}]}),
+            );
+        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        assert_eq!(e.index, 1);
+        assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
+    }
+
+    #[test]
     fn missing_routes_array_is_created() {
         let mut cfg = json!({"apps": {"http": {"servers": {"srv0": {"listen": [":443"]}}}}});
         let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
@@ -1093,6 +1203,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn https_server_falls_back_to_the_sole_non_443_server() {
+        let cfg = json!({"apps": {"http": {"servers": {"srv0": {"listen": [":8080"]}}}}});
+        assert_eq!(https_server(&cfg, None).unwrap(), "srv0");
+    }
+
+    #[test]
     fn https_server_errors_when_none_of_several_listen_on_443() {
         let mut cfg = split_servers();
         cfg["apps"]["http"]["servers"]["srv1"]["listen"] = json!([":8443"]);
@@ -1185,6 +1301,76 @@ pub(crate) mod tests {
             vec![
                 "route for x.example.com has additional handlers not managed by route.create: [headers]"
             ]
+        );
+    }
+
+    #[test]
+    fn create_warns_when_an_unchanged_route_has_inner_matchers() {
+        let warning = |host: &str| {
+            format!(
+                "route for {host} applies some handlers conditionally (inner matchers); result may not match the request"
+            )
+        };
+        let mut cfg = adapted();
+        let before = cfg.clone();
+        let opts = ProxyOptions {
+            streaming: false,
+            max_body_bytes: Some(1073741824),
+        };
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "gitea.scottkey.me",
+            &["10.0.0.20:3000".into()],
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(e.warnings, vec![warning("gitea.scottkey.me")]);
+        assert_eq!(cfg, before);
+        let mut cfg = subroute_site(
+            "lan.scottkey.me",
+            json!([
+                { "match": [{ "remote_ip": { "ranges": ["10.0.0.0/8"] } }],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "lan.scottkey.me",
+            &["10.0.0.40:80".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(e.warnings, vec![warning("lan.scottkey.me")]);
+    }
+
+    #[test]
+    fn create_ignores_an_empty_inner_match() {
+        let mut cfg = subroute_site(
+            "lan.scottkey.me",
+            json!([
+                { "match": [],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "lan.scottkey.me",
+            &["10.0.0.40:80".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            e.warnings.iter().all(|w| !w.contains("inner matchers")),
+            "{:?}",
+            e.warnings
         );
     }
 
