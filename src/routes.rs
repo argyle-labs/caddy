@@ -232,7 +232,12 @@ fn has_inner_matchers(handle: &Value) -> bool {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .any(|r| r.get("match").is_some() || r.get("handle").is_some_and(has_inner_matchers))
+            .any(|r| {
+                r.get("match")
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| !m.is_empty())
+                    || r.get("handle").is_some_and(has_inner_matchers)
+            })
     })
 }
 
@@ -1332,6 +1337,31 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
         assert_eq!(e.warnings, vec![warning("lan.scottkey.me")]);
+    }
+
+    #[test]
+    fn create_ignores_an_empty_inner_match() {
+        let mut cfg = subroute_site(
+            "lan.scottkey.me",
+            json!([
+                { "match": [],
+                  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.0.40:80" }] }] }
+            ]),
+        );
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "lan.scottkey.me",
+            &["10.0.0.40:80".into()],
+            &ProxyOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            e.warnings.iter().all(|w| !w.contains("inner matchers")),
+            "{:?}",
+            e.warnings
+        );
     }
 
     #[test]
