@@ -820,20 +820,14 @@ mod tests {
     }
 
     #[test]
-    fn adopt_with_persist_on_forces_one_autosave_write() {
+    fn adopt_with_persist_on_makes_no_writes() {
         let fake = Fake::new(live(), 0);
         let calls = fake.serve(|| {
             let r = block(tools::adopt(&c(), false, false)).unwrap();
             assert_eq!(r.action, tools::AdoptAction::Adopted);
             assert!(r.persist && r.changes.is_empty());
         });
-        let w = writes(&calls);
-        assert_eq!(w.len(), 1, "{calls:?}");
-        assert_eq!(
-            (w[0].method.as_str(), w[0].path.as_str()),
-            ("POST", "config/")
-        );
-        assert!(w[0].headers.contains("must-revalidate"), "{}", w[0].headers);
+        assert!(writes(&calls).is_empty(), "{calls:?}");
         assert_eq!(fake.config(), live());
     }
 
