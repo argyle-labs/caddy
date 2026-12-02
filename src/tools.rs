@@ -822,18 +822,26 @@ pub struct UnitChange {
     pub exec_start: String,
     /// `None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes.
     pub exec_reload: Option<String>,
-    /// Files to move aside so nothing loads them again.
-    pub archive: Vec<String>,
+    pub autosave_path: String,
+    /// Checks the unit seam must pass before applying the change.
+    pub preconditions: Vec<String>,
     pub reason: String,
 }
 
 pub fn required_host_change() -> UnitChange {
     UnitChange {
         unit: "caddy.service".to_string(),
-        exec_start: "caddy run --resume".to_string(),
+        exec_start: "caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile"
+            .to_string(),
         exec_reload: None,
-        archive: vec!["/etc/caddy/Caddyfile".to_string()],
-        reason: "start from the autosave so admin-API changes survive restarts and reloads"
+        autosave_path: AUTOSAVE.to_string(),
+        preconditions: vec![
+            format!("autosave file exists and is non-empty at {AUTOSAVE}"),
+            "EnvironmentFile still provides CF_API_TOKEN".to_string(),
+        ],
+        reason: "start from the autosave so admin-API changes survive restarts and reloads; \
+                 the Caddyfile stays as the fallback when the autosave is missing and may be \
+                 stale relative to admin-API changes"
             .to_string(),
     }
 }
@@ -854,7 +862,7 @@ pub struct AdoptReport {
     pub warnings: Vec<String>,
 }
 
-pub const AUTOSAVE: &str = "caddy default autosave location";
+pub const AUTOSAVE: &str = "/var/lib/caddy/.config/caddy/autosave.json";
 
 pub async fn adopt(c: &Caddy, adopted: bool, dry_run: bool) -> Result<AdoptReport> {
     let p = persist(c, dry_run).await?;
