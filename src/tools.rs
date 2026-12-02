@@ -97,17 +97,21 @@ fn adoption(name: &str) -> Result<Adoption> {
 /// is cleared so the warning keeps firing until caddy.adopt runs again.
 fn reconcile_adoption(
     name: &str,
-    adopted: Adoption,
+    stored: Adoption,
+    effective: Adoption,
     dry_run: bool,
-    warnings: &[String],
 ) -> Result<()> {
-    if adopted != Adoption::NotAdopted && !dry_run && warnings.iter().any(|w| w == NOT_ADOPTED) {
+    if clears_adoption(stored, effective, dry_run) {
         let mut row = endpoint_db::require(name)?;
         row.persist_ready = None;
         row.host_confirmed = None;
         endpoint_db::update(&row)?;
     }
     Ok(())
+}
+
+fn clears_adoption(stored: Adoption, effective: Adoption, dry_run: bool) -> bool {
+    !dry_run && stored != Adoption::NotAdopted && effective == Adoption::NotAdopted
 }
 
 #[orca_struct(args)]
@@ -498,7 +502,7 @@ pub async fn set_route(
     args: &RouteSetArgs,
     dry_run: bool,
     adopted: Adoption,
-) -> Result<RouteSetReport> {
+) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
     if upstreams.is_empty() {
@@ -524,26 +528,30 @@ pub async fn set_route(
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
-        warnings.extend(adopted.effective(cfg).warnings());
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
-            out: RouteSetReport {
-                dry_run,
-                route: ProxyRoute {
-                    server,
-                    hosts: vec![host.clone()],
-                    upstreams: upstreams.clone(),
-                    nested: false,
+            out: (
+                RouteSetReport {
+                    dry_run,
+                    route: ProxyRoute {
+                        server,
+                        hosts: vec![host.clone()],
+                        upstreams: upstreams.clone(),
+                        nested: false,
+                    },
+                    action: edit.action,
+                    index: edit.index,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
                 },
-                action: edit.action,
-                index: edit.index,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+                effective,
+            ),
             changes,
         })
     })
@@ -569,8 +577,8 @@ pub async fn set_route(
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = set_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let (report, effective) = set_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
     Ok(report)
 }
 
@@ -609,7 +617,7 @@ pub async fn create_route(
     args: &RouteCreateArgs,
     dry_run: bool,
     adopted: Adoption,
-) -> Result<RouteSetReport> {
+) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
     if upstreams.is_empty() {
@@ -642,26 +650,30 @@ pub async fn create_route(
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
+        let effective = adopted.effective(cfg);
         let mut warnings = config_warnings(cfg);
-        warnings.extend(adopted.effective(cfg).warnings());
+        warnings.extend(effective.warnings());
         warnings.extend(tls.warnings.iter().cloned());
         warnings.extend(edit.warnings);
         Ok(Planned {
-            out: RouteSetReport {
-                dry_run,
-                route: ProxyRoute {
-                    server,
-                    hosts: vec![host.clone()],
-                    upstreams: upstreams.clone(),
-                    nested: false,
+            out: (
+                RouteSetReport {
+                    dry_run,
+                    route: ProxyRoute {
+                        server,
+                        hosts: vec![host.clone()],
+                        upstreams: upstreams.clone(),
+                        nested: false,
+                    },
+                    action: edit.action,
+                    index: edit.index,
+                    changed: !changes.is_empty(),
+                    tls,
+                    changes: changes.clone(),
+                    warnings,
                 },
-                action: edit.action,
-                index: edit.index,
-                changed: !changes.is_empty(),
-                tls,
-                changes: changes.clone(),
-                warnings,
-            },
+                effective,
+            ),
             changes,
         })
     })
@@ -685,8 +697,8 @@ pub async fn create_route(
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = create_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let (report, effective) = create_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
     Ok(report)
 }
 
@@ -725,7 +737,7 @@ pub async fn delete_route(
     args: &RouteDeleteArgs,
     dry_run: bool,
     adopted: Adoption,
-) -> Result<RouteDeleteReport> {
+) -> Result<(RouteDeleteReport, Adoption)> {
     let host = normalize_host(&args.host)?;
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
@@ -751,31 +763,39 @@ pub async fn delete_route(
             if !args.ignore_missing {
                 bail!("no reverse-proxy route for host '{host}' on server '{server}'");
             }
+            let effective = adopted.effective(cfg);
             return Ok(Planned {
-                out: RouteDeleteReport {
-                    dry_run,
-                    server,
-                    host: host.clone(),
-                    action: RouteAction::Unchanged,
-                    index: None,
-                    changes: vec![],
-                    warnings: [config_warnings(cfg), adopted.effective(cfg).warnings()].concat(),
-                },
+                out: (
+                    RouteDeleteReport {
+                        dry_run,
+                        server,
+                        host: host.clone(),
+                        action: RouteAction::Unchanged,
+                        index: None,
+                        changes: vec![],
+                        warnings: [config_warnings(cfg), effective.warnings()].concat(),
+                    },
+                    effective,
+                ),
                 changes: vec![],
             });
         };
         guard_self(cfg, &base_url, &host, &existing)?;
         let edit = routes::delete_route(cfg, &server, &host)?;
+        let effective = adopted.effective(cfg);
         Ok(Planned {
-            out: RouteDeleteReport {
-                dry_run,
-                server,
-                host: host.clone(),
-                action: edit.action,
-                index: Some(edit.index),
-                changes: edit.changes.clone(),
-                warnings: [config_warnings(cfg), adopted.effective(cfg).warnings()].concat(),
-            },
+            out: (
+                RouteDeleteReport {
+                    dry_run,
+                    server,
+                    host: host.clone(),
+                    action: edit.action,
+                    index: Some(edit.index),
+                    changes: edit.changes.clone(),
+                    warnings: [config_warnings(cfg), effective.warnings()].concat(),
+                },
+                effective,
+            ),
             changes: edit.changes,
         })
     })
@@ -799,8 +819,8 @@ pub async fn delete_route(
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let (report, effective) = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, effective, report.dry_run)?;
     Ok(report)
 }
 
@@ -1163,6 +1183,22 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 mod tests {
     use super::*;
 
+    #[test]
+    fn reconcile_clears_when_effective_not_adopted() {
+        use Adoption::*;
+        assert!(clears_adoption(PersistReady, NotAdopted, false));
+        assert!(clears_adoption(HostConfirmed, NotAdopted, false));
+        assert!(!clears_adoption(HostConfirmed, NotAdopted, true));
+    }
+
+    #[test]
+    fn reconcile_unchanged_when_effective_matches() {
+        use Adoption::*;
+        for a in [NotAdopted, PersistReady, HostConfirmed] {
+            assert!(!clears_adoption(a, a, false));
+        }
+    }
+
     const WRITES: [&str; 7] = [
         "caddy.adopt",
         "caddy.reload",
@@ -1189,6 +1225,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(create_route(&c, &args, true, Adoption::HostConfirmed))
+            .map(|(r, _)| r)
             .unwrap_err()
             .to_string();
         assert!(e.contains("max_body_bytes"), "{e}");

@@ -512,6 +512,7 @@ mod tests {
                     false,
                     tools::Adoption::HostConfirmed,
                 ))
+                .map(|(r, _)| r)
                 .unwrap(),
             )
         });
@@ -552,6 +553,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert!(!again.changed);
             assert_eq!(again.action, routes::RouteAction::Unchanged);
@@ -572,6 +574,7 @@ mod tests {
                     true,
                     tools::Adoption::HostConfirmed,
                 ))
+                .map(|(r, _)| r)
                 .unwrap(),
             )
         });
@@ -600,6 +603,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap_err()
             .to_string();
             assert!(e.contains("other conditions"), "{e}");
@@ -620,6 +624,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap_err()
             .to_string();
             assert!(e.contains("admin API"), "{e}");
@@ -637,6 +642,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
         });
         assert_eq!(writes(&calls).len(), 3);
@@ -650,6 +656,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap_err();
             assert!(api::is_conflict(&e), "{e:#}");
         });
@@ -676,6 +683,7 @@ mod tests {
                             false,
                             tools::Adoption::HostConfirmed
                         ))
+                        .map(|(r, _)| r)
                         .is_err(),
                         "{host} {up}"
                     );
@@ -701,6 +709,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap_err();
             assert!(format!("{e:#}").contains("no reverse-proxy route"), "{e:#}");
         });
@@ -713,6 +722,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
             assert_eq!(r.index, None);
@@ -740,6 +750,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert_eq!(r.index, 1);
             assert!(
@@ -777,6 +788,7 @@ mod tests {
                     false,
                     tools::Adoption::HostConfirmed
                 ))
+                .map(|(r, _)| r)
                 .unwrap_err()
             );
             assert!(e.contains("srv1") && e.contains("--server"), "{e}");
@@ -790,6 +802,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
         });
@@ -812,6 +825,7 @@ mod tests {
                 true,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert!(r.dry_run);
             assert_eq!(r.action, routes::RouteAction::Removed);
@@ -824,6 +838,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
         });
         let w = writes(&calls);
@@ -1006,6 +1021,7 @@ mod tests {
                     false,
                     adopted,
                 ))
+                .map(|(r, _)| r)
                 .unwrap();
                 let w: Vec<&str> = out
                     .warnings
@@ -1099,6 +1115,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert!(
                 out.warnings.contains(&tools::NOT_ADOPTED.to_string()),
@@ -1187,6 +1204,7 @@ mod tests {
                     false,
                     tools::Adoption::HostConfirmed,
                 ))
+                .map(|(r, _)| r)
                 .unwrap_err()
                 .to_string();
                 assert!(e.contains("no Etag"), "{e}");
@@ -1198,6 +1216,7 @@ mod tests {
                     true,
                     tools::Adoption::HostConfirmed
                 ))
+                .map(|(r, _)| r)
                 .is_ok());
             },
         );
@@ -1226,6 +1245,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap();
             assert!(out.changed && !out.dry_run);
             assert_eq!(out.action, routes::RouteAction::Inserted);
@@ -1262,6 +1282,7 @@ mod tests {
                 false,
                 tools::Adoption::HostConfirmed,
             ))
+            .map(|(r, _)| r)
             .unwrap_err()
             .to_string();
             assert!(e.contains("admin API"), "{e}");
