@@ -855,9 +855,6 @@ pub const AUTOSAVE: &str = "caddy default autosave location";
 
 pub async fn adopt(c: &Caddy, adopted: bool, dry_run: bool) -> Result<AdoptReport> {
     let p = persist(c, dry_run).await?;
-    if !p.changed && !adopted {
-        rewrite(c, dry_run).await?;
-    }
     Ok(AdoptReport {
         dry_run,
         action: if p.changed || !adopted {
@@ -874,9 +871,8 @@ pub async fn adopt(c: &Caddy, adopted: bool, dry_run: bool) -> Result<AdoptRepor
 }
 
 /// Make the admin API this Caddy's source of truth: turn `admin.config.persist`
-/// back on if it is `false` (`PATCH /config/admin`), otherwise force one
-/// unchanged `POST /config/` so Caddy writes `autosave.json`, then mark the
-/// endpoint adopted. The unit change that makes Caddy start from the autosave
+/// back on if it is `false` (`PATCH /config/admin`), then mark the endpoint
+/// adopted. With persist already on, no writes are made. The unit change that makes Caddy start from the autosave
 /// is returned as `required_host_change` for the host's service manager to
 /// apply. `dryRun` reads and plans without writing.
 #[orca_tool(
