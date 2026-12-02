@@ -445,6 +445,9 @@ pub async fn create_route(
     for u in &upstreams {
         check_dial(u)?;
     }
+    if args.max_body_bytes == Some(0) {
+        bail!("max_body_bytes must be at least 1; Caddy treats 0 as no limit, so omit it instead");
+    }
     let opts = routes::ProxyOptions {
         streaming: args.streaming,
         max_body_bytes: args.max_body_bytes,
@@ -779,6 +782,27 @@ mod tests {
         "caddy.tls.ensure",
         "caddy.config.persist",
     ];
+
+    #[test]
+    fn create_route_rejects_zero_max_body_bytes() {
+        let c = Caddy::new("http://127.0.0.1:1", None).unwrap();
+        let args = RouteCreateArgs {
+            name: "edge".into(),
+            host: "svc.example.com".into(),
+            upstream: vec!["127.0.0.1:8080".into()],
+            server: None,
+            streaming: false,
+            max_body_bytes: Some(0),
+            replace: false,
+        };
+        let e = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(create_route(&c, &args, true))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("max_body_bytes"), "{e}");
+    }
 
     #[test]
     fn empty_routes_give_a_clear_error() {
