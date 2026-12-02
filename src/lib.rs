@@ -648,6 +648,7 @@ mod tests {
         let calls = fake.serve(|| {
             let r = block(tools::delete_route(&c(), &args, false)).unwrap();
             assert_eq!(r.action, routes::RouteAction::Unchanged);
+            assert_eq!(r.index, None);
         });
         assert!(writes(&calls).is_empty());
     }
