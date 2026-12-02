@@ -1187,13 +1187,19 @@ pub async fn adopt(
 )]
 async fn caddy_adopt(args: AdoptArgs, ctx: &ToolCtx) -> Result<AdoptReport> {
     let c = connect(&args.name).await?;
-    let mut row = endpoint_db::require(&args.name)?;
-    let persist_ready = row.persist_ready == Some(true);
+    let persist_ready = endpoint_db::require(&args.name)?.persist_ready == Some(true);
     let report = adopt(&c, persist_ready, args.confirm_host, ctx.dry_run()).await?;
-    if record_adoption(&mut row, args.confirm_host, report.dry_run) {
+    save_adoption(&args.name, args.confirm_host, report.dry_run)?;
+    Ok(report)
+}
+
+/// Re-reads the row so edits landing during the adopt round trip survive.
+fn save_adoption(name: &str, confirm_host: bool, dry_run: bool) -> Result<()> {
+    let mut row = endpoint_db::require(name)?;
+    if record_adoption(&mut row, confirm_host, dry_run) {
         endpoint_db::update(&row)?;
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Returns whether `row` changed and needs saving.
@@ -1687,6 +1693,23 @@ mod tests {
         let e = with_db(&db, || run(caddy_update(args, &ctx())).err().unwrap());
         assert!(e.to_string().contains("no row change for `edge`"), "{e}");
         assert!(!db.lock().unwrap().ops.iter().any(|o| o == "secret.op:set"));
+    }
+
+    #[test]
+    fn save_adoption_keeps_fields_changed_during_adopt() {
+        let db = seeded();
+        with_db(&db, || {
+            let args = UpdateArgs {
+                routes: vec![route::parse_route("lan=http://10.0.0.5:2019").unwrap()],
+                ..update_args()
+            };
+            run(caddy_update(args, &ctx())).ok().unwrap();
+            save_adoption("edge", true, false).unwrap();
+            let row = endpoint_db::require("edge").unwrap();
+            assert_eq!(row.routes.len(), 1);
+            assert_eq!(row.persist_ready, Some(true));
+            assert_eq!(row.host_confirmed, Some(true));
+        });
     }
 
     #[test]
