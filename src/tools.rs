@@ -95,7 +95,18 @@ fn adoption(name: &str) -> Result<Adoption> {
 
 /// A stored adoption the live config contradicts (`persist` turned off since)
 /// is cleared so the warning keeps firing until caddy.adopt runs again.
-fn reconcile_adoption(
+fn reconcile_adoption(name: &str, adopted: Adoption, dry_run: bool, warnings: &mut Vec<String>) {
+    let res = clear_stale_adoption(name, adopted, dry_run, warnings);
+    warnings.extend(reconcile_warning(res));
+}
+
+/// The route write has already committed, so a failure here must not fail the call.
+fn reconcile_warning(res: Result<()>) -> Option<String> {
+    res.err()
+        .map(|e| format!("route written; failed to update stored adoption state: {e}"))
+}
+
+fn clear_stale_adoption(
     name: &str,
     adopted: Adoption,
     dry_run: bool,
@@ -569,8 +580,8 @@ pub async fn set_route(
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = set_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let mut report = set_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &mut report.warnings);
     Ok(report)
 }
 
@@ -685,8 +696,8 @@ pub async fn create_route(
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = create_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let mut report = create_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &mut report.warnings);
     Ok(report)
 }
 
@@ -799,8 +810,8 @@ pub async fn delete_route(
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
     let c = connect(&args.name).await?;
     let adopted = adoption(&args.name)?;
-    let report = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
-    reconcile_adoption(&args.name, adopted, report.dry_run, &report.warnings)?;
+    let mut report = delete_route(&c, &args, ctx.dry_run(), adopted).await?;
+    reconcile_adoption(&args.name, adopted, report.dry_run, &mut report.warnings);
     Ok(report)
 }
 
@@ -1139,6 +1150,17 @@ async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Prox
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconcile_failure_becomes_warning() {
+        assert_eq!(super::reconcile_warning(Ok(())), None);
+        let w =
+            super::reconcile_warning(Err(plugin_toolkit::anyhow::anyhow!("db locked"))).unwrap();
+        assert_eq!(
+            w,
+            "route written; failed to update stored adoption state: db locked"
+        );
+    }
+
     use super::*;
 
     const WRITES: [&str; 7] = [
