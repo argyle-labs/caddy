@@ -1322,6 +1322,10 @@ mod tests {
             assert_eq!(role(n), Some("admin"), "{n}");
             assert!(aware.contains(&n), "{n}");
         }
+        for n in ["caddy.create", "caddy.update"] {
+            assert_eq!(role(n), Some("admin"), "{n}");
+            assert!(!aware.contains(&n), "{n}");
+        }
         let gated = plugin_toolkit::dispatch::execute_gated_names();
         assert!(WRITES.iter().all(|n| !gated.contains(n)));
     }
@@ -1447,5 +1451,288 @@ mod tests {
         assert!(config_warnings(&json!({})).is_empty());
         let w = config_warnings(&json!({"admin": {"config": {"load": {"module": "http"}}}}));
         assert!(w[0].contains("admin.config.load"), "{w:?}");
+    }
+
+    use plugin_toolkit::serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Db {
+        rows: Vec<Value>,
+        secrets: Vec<(String, String)>,
+        ops: Vec<String>,
+        fail_insert: Option<String>,
+        fail_secret_set: bool,
+        update_misses: bool,
+    }
+
+    fn text(row: &Value, col: &str) -> String {
+        row[col]["v"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn with_db<T>(db: &Arc<Mutex<Db>>, f: impl FnOnce() -> T) -> T {
+        let db = db.clone();
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |cap: &str, req: &str| {
+                let req: Value = plugin_toolkit::serde_json::from_str(req).unwrap();
+                let mut db = db.lock().unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                db.ops.push(format!("{cap}:{op}"));
+                match (cap, op.as_str()) {
+                    ("db.op", "list") => Ok(json!({"rows": db.rows}).to_string()),
+                    ("db.op", "insert") => {
+                        if let Some(e) = db.fail_insert.clone() {
+                            return Err(e);
+                        }
+                        db.rows.push(req["row"].clone());
+                        Ok(json!({"affected": 1}).to_string())
+                    }
+                    ("db.op", "update") => {
+                        let id = text(&req["row"], "id");
+                        let misses = db.update_misses;
+                        let hit = db.rows.iter_mut().find(|r| text(r, "id") == id);
+                        match hit {
+                            Some(r) if !misses => {
+                                *r = req["row"].clone();
+                                Ok(json!({"affected": 1}).to_string())
+                            }
+                            _ => Ok(json!({"affected": 0}).to_string()),
+                        }
+                    }
+                    ("db.op", "delete") => {
+                        let key = req["key"].as_str().unwrap().to_string();
+                        let before = db.rows.len();
+                        db.rows.retain(|r| text(r, "id") != key);
+                        Ok(json!({"affected": before - db.rows.len()}).to_string())
+                    }
+                    ("secret.op", "set") => {
+                        if db.fail_secret_set {
+                            return Err("secret store offline".into());
+                        }
+                        let kv = (
+                            req["name"].as_str().unwrap().to_string(),
+                            req["value"].as_str().unwrap().to_string(),
+                        );
+                        db.secrets.push(kv);
+                        Ok(json!({}).to_string())
+                    }
+                    ("secret.op", "delete") => Ok(json!({"found": true}).to_string()),
+                    _ => Err(format!("unexpected {cap}:{op}")),
+                }
+            }),
+            f,
+        )
+    }
+
+    fn ctx() -> ToolCtx {
+        let cfg = Arc::new(plugin_toolkit::contract::config::Config::load().unwrap());
+        ToolCtx::new(cfg)
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn create_args() -> CreateArgs {
+        CreateArgs {
+            name: "edge".into(),
+            api_key: "k1".into(),
+            routes: vec![],
+        }
+    }
+
+    fn update_args() -> UpdateArgs {
+        UpdateArgs {
+            name: "edge".into(),
+            api_key: None,
+            routes: vec![],
+            enabled: None,
+        }
+    }
+
+    fn seeded() -> Arc<Mutex<Db>> {
+        let db = Arc::new(Mutex::new(Db::default()));
+        with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).ok().unwrap()
+        });
+        db.lock().unwrap().ops.clear();
+        db
+    }
+
+    fn adopted_db() -> Arc<Mutex<Db>> {
+        let db = seeded();
+        with_db(&db, || {
+            let mut row = endpoint_db::require("edge").unwrap();
+            row.persist_ready = Some(true);
+            row.host_confirmed = Some(true);
+            assert!(endpoint_db::update(&row).unwrap());
+        });
+        db.lock().unwrap().ops.clear();
+        db
+    }
+
+    #[test]
+    fn create_stores_row_and_secret_without_adoption() {
+        let db = Arc::new(Mutex::new(Db::default()));
+        let out = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).ok().unwrap()
+        });
+        assert_eq!(out.endpoint.name, "edge");
+        assert!(out.endpoint.enabled);
+        assert_eq!(out.endpoint.persist_ready, None);
+        assert_eq!(out.endpoint.host_confirmed, None);
+        let db = db.lock().unwrap();
+        assert_eq!(db.rows.len(), 1);
+        assert_eq!(db.secrets.len(), 1);
+        assert!(db.secrets[0].0.ends_with("api_key"), "{:?}", db.secrets);
+        assert_eq!(db.secrets[0].1, "k1");
+    }
+
+    #[test]
+    fn create_maps_duplicate_name_to_conflict() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_insert: Some(
+                "UNIQUE constraint failed: endpoints.provider, endpoints.name".into(),
+            ),
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        let e = format!("{e:#}");
+        assert!(e.contains("caddy endpoint 'edge' already exists"), "{e}");
+        assert!(e.contains("caddy.update"), "{e}");
+        assert!(db.lock().unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn create_passes_through_other_insert_errors() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_insert: Some("disk full".into()),
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        let e = format!("{e:#}");
+        assert!(e.contains("disk full"), "{e}");
+        assert!(!e.contains("already exists"), "{e}");
+    }
+
+    #[test]
+    fn create_rolls_back_row_when_secret_store_fails() {
+        let db = Arc::new(Mutex::new(Db {
+            fail_secret_set: true,
+            ..Db::default()
+        }));
+        let e = with_db(&db, || {
+            run(caddy_create(create_args(), &ctx())).err().unwrap()
+        });
+        assert!(format!("{e:#}").contains("secret store offline"), "{e:#}");
+        let db = db.lock().unwrap();
+        assert!(db.rows.is_empty(), "row left behind: {:?}", db.rows);
+        assert!(db.ops.iter().any(|o| o == "db.op:delete"), "{:?}", db.ops);
+    }
+
+    #[test]
+    fn update_reports_applied_fields_in_order() {
+        let db = seeded();
+        let args = UpdateArgs {
+            api_key: Some("k2".into()),
+            routes: vec![route::parse_route("lan=http://10.0.0.5:2019").unwrap()],
+            enabled: Some(false),
+            ..update_args()
+        };
+        let out = with_db(&db, || run(caddy_update(args, &ctx())).ok().unwrap());
+        assert_eq!(out.applied, ["api_key", "routes", "enabled"]);
+        assert!(!out.endpoint.enabled);
+        assert_eq!(out.endpoint.routes.len(), 1);
+        let db = db.lock().unwrap();
+        assert_eq!(db.secrets.last().unwrap().1, "k2");
+    }
+
+    #[test]
+    fn update_applies_only_given_fields() {
+        let db = seeded();
+        let args = UpdateArgs {
+            enabled: Some(false),
+            ..update_args()
+        };
+        let out = with_db(&db, || run(caddy_update(args, &ctx())).ok().unwrap());
+        assert_eq!(out.applied, ["enabled"]);
+    }
+
+    #[test]
+    fn update_without_fields_is_an_error() {
+        let db = seeded();
+        let e = with_db(&db, || {
+            run(caddy_update(update_args(), &ctx())).err().unwrap()
+        });
+        assert!(e.to_string().contains("no fields to update"), "{e}");
+        assert!(!db.lock().unwrap().ops.iter().any(|o| o == "db.op:update"));
+    }
+
+    #[test]
+    fn update_errors_when_no_row_changes() {
+        let db = seeded();
+        db.lock().unwrap().update_misses = true;
+        let args = UpdateArgs {
+            enabled: Some(false),
+            ..update_args()
+        };
+        let e = with_db(&db, || run(caddy_update(args, &ctx())).err().unwrap());
+        assert!(e.to_string().contains("no row change for `edge`"), "{e}");
+        assert!(!db.lock().unwrap().ops.iter().any(|o| o == "secret.op:set"));
+    }
+
+    #[test]
+    fn reconcile_clears_contradicted_adoption() {
+        let db = adopted_db();
+        with_db(&db, || {
+            reconcile_adoption(
+                "edge",
+                Adoption::HostConfirmed,
+                false,
+                &[NOT_ADOPTED.to_string()],
+            )
+            .unwrap();
+            let row = endpoint_db::require("edge").unwrap();
+            assert_eq!(row.persist_ready, None);
+            assert_eq!(row.host_confirmed, None);
+        });
+    }
+
+    #[test]
+    fn reconcile_keeps_adoption_on_dry_run() {
+        let db = adopted_db();
+        with_db(&db, || {
+            reconcile_adoption(
+                "edge",
+                Adoption::HostConfirmed,
+                true,
+                &[NOT_ADOPTED.to_string()],
+            )
+            .unwrap();
+        });
+        assert!(db.lock().unwrap().ops.is_empty());
+    }
+
+    #[test]
+    fn reconcile_keeps_when_stored_not_adopted_or_no_warning() {
+        let db = adopted_db();
+        with_db(&db, || {
+            reconcile_adoption(
+                "edge",
+                Adoption::NotAdopted,
+                false,
+                &[NOT_ADOPTED.to_string()],
+            )
+            .unwrap();
+            reconcile_adoption("edge", Adoption::PersistReady, false, &[]).unwrap();
+        });
+        assert!(db.lock().unwrap().ops.is_empty());
     }
 }
