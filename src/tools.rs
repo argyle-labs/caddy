@@ -1194,8 +1194,11 @@ async fn caddy_adopt(args: AdoptArgs, ctx: &ToolCtx) -> Result<AdoptReport> {
 }
 
 /// Re-reads the row so edits landing during the adopt round trip survive.
+/// Skips the enabled check: the Caddy writes already landed, so a disable
+/// mid-adopt must not drop the adoption record.
 fn save_adoption(name: &str, confirm_host: bool, dry_run: bool) -> Result<()> {
-    let mut row = endpoint_db::require(name)?;
+    let mut row =
+        endpoint_db::get(name)?.ok_or_else(|| runtime::missing_row_error(PROVIDER, name))?;
     if record_adoption(&mut row, confirm_host, dry_run) {
         endpoint_db::update(&row)?;
     }
@@ -1707,6 +1710,23 @@ mod tests {
             save_adoption("edge", true, false).unwrap();
             let row = endpoint_db::require("edge").unwrap();
             assert_eq!(row.routes.len(), 1);
+            assert_eq!(row.persist_ready, Some(true));
+            assert_eq!(row.host_confirmed, Some(true));
+        });
+    }
+
+    #[test]
+    fn save_adoption_records_state_when_disabled_mid_adopt() {
+        let db = seeded();
+        with_db(&db, || {
+            let args = UpdateArgs {
+                enabled: Some(false),
+                ..update_args()
+            };
+            run(caddy_update(args, &ctx())).ok().unwrap();
+            save_adoption("edge", true, false).unwrap();
+            let row = endpoint_db::get("edge").unwrap().unwrap();
+            assert!(!row.enabled);
             assert_eq!(row.persist_ready, Some(true));
             assert_eq!(row.host_confirmed, Some(true));
         });
