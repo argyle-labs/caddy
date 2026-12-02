@@ -653,6 +653,37 @@ mod tests {
     }
 
     #[test]
+    fn route_delete_names_the_other_server_when_the_default_lacks_the_host() {
+        let mut cfg = live();
+        cfg["apps"]["http"]["servers"]["srv1"] = json!({ "listen": [":8443"], "routes": [
+            { "match": [{ "host": ["side.scottkey.me"] }],
+              "handle": [{ "handler": "reverse_proxy",
+                           "upstreams": [{ "dial": "10.0.0.22:80" }] }] }
+        ]});
+        let mut args = tools::RouteDeleteArgs {
+            name: "edge".into(),
+            host: "side.scottkey.me".into(),
+            server: None,
+            ignore_missing: true,
+        };
+        let fake = Fake::new(cfg, 0);
+        let calls = fake.serve(|| {
+            let e = format!(
+                "{:#}",
+                block(tools::delete_route(&c(), &args, false)).unwrap_err()
+            );
+            assert!(e.contains("srv1") && e.contains("--server"), "{e}");
+        });
+        assert!(writes(&calls).is_empty());
+        args.host = "nope.scottkey.me".into();
+        let calls = fake.serve(|| {
+            let r = block(tools::delete_route(&c(), &args, false)).unwrap();
+            assert_eq!(r.action, routes::RouteAction::Unchanged);
+        });
+        assert!(writes(&calls).is_empty());
+    }
+
+    #[test]
     fn route_delete_writes_apps_and_dry_run_does_not() {
         let args = tools::RouteDeleteArgs {
             name: "edge".into(),
