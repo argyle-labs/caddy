@@ -506,6 +506,10 @@ pub struct RouteSetArgs {
     /// Http server to edit; optional when the instance has exactly one.
     #[arg(long)]
     pub server: Option<String>,
+    /// Overwrite hand-tuned balancing on the existing route with the passed balancing options.
+    #[arg(long)]
+    #[serde(default)]
+    pub replace: bool,
     #[command(flatten)]
     #[serde(flatten)]
     pub balancing: BalancingArgs,
@@ -676,7 +680,14 @@ pub async fn set_route(
             &host,
             &[upstreams.clone(), existing].concat(),
         )?;
-        let edit = routes::upsert_route(cfg, &server, &host, &upstreams, balancing.as_ref())?;
+        let request = match &balancing {
+            Some(balancing) if !args.balancing.is_empty() => routes::BalancingRequest::Chosen {
+                balancing,
+                replace: args.replace,
+            },
+            defaults => routes::BalancingRequest::Defaults(defaults.as_ref()),
+        };
+        let edit = routes::upsert_route(cfg, &server, &host, &upstreams, request)?;
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);

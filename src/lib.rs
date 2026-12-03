@@ -497,6 +497,7 @@ mod tests {
             host: "Orca.ScottKey.me".into(),
             upstream: vec!["10.0.0.6:12000".into()],
             server: None,
+            replace: false,
             balancing: tools::BalancingArgs::default(),
         }
     }
