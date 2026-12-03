@@ -284,6 +284,13 @@ fn apply_balancing(proxy: &mut Value, balancing: &Balancing) {
     proxy["health_checks"] = health_checks_json(balancing);
 }
 
+fn clear_balancing(proxy: &mut Value) {
+    if let Some(proxy) = proxy.as_object_mut() {
+        proxy.remove("load_balancing");
+        proxy.remove("health_checks");
+    }
+}
+
 fn read_balancing(proxy: &Value) -> Option<Option<Balancing>> {
     let (lb, checks) = match (proxy.get("load_balancing"), proxy.get("health_checks")) {
         (None, None) => return Some(None),
@@ -542,8 +549,9 @@ pub fn upsert_route(
         match found.as_mut_slice() {
             [only] => {
                 only["upstreams"] = Value::Array(dials);
-                if let Some(balancing) = balancing {
-                    apply_balancing(only, balancing);
+                match balancing {
+                    Some(balancing) => apply_balancing(only, balancing),
+                    None => clear_balancing(only),
                 }
             }
             many => bail!(
@@ -1700,6 +1708,29 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
+    }
+
+    #[test]
+    fn shrinking_to_one_upstream_drops_balancing() {
+        let mut cfg = sample();
+        let single = vec!["10.0.0.5:8080".to_string()];
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            Some(&preferred_order()),
+        )
+        .unwrap();
+        let shrunk = upsert_route(&mut cfg, "srv0", "new.example.com", &single, None).unwrap();
+        assert_eq!(shrunk.action, RouteAction::Updated);
+
+        let mut fresh = sample();
+        upsert_route(&mut fresh, "srv0", "new.example.com", &single, None).unwrap();
+        assert_eq!(cfg, fresh);
+
+        let rerun = upsert_route(&mut cfg, "srv0", "new.example.com", &single, None).unwrap();
+        assert_eq!(rerun.action, RouteAction::Unchanged);
     }
 
     #[test]
