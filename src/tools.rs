@@ -560,21 +560,31 @@ impl BalancingArgs {
         {
             bail!("health_interval and health_timeout need health_uri");
         }
-        let active_health = match &self.health_uri {
+        let active_health = match self.health_uri.as_deref().map(str::trim) {
             None => None,
             Some(uri) if !uri.starts_with('/') => {
                 bail!("health_uri must be a path starting with '/', got {uri:?}")
             }
             Some(uri) => Some(routes::ActiveHealth {
-                uri: uri.clone(),
+                uri: uri.to_string(),
                 interval: duration_or("health_interval", &self.health_interval, "10s")?,
                 timeout: duration_or("health_timeout", &self.health_timeout, "3s")?,
             }),
         };
+        let try_duration = duration_or("try_duration", &self.try_duration, "5s")?;
+        if upstream_count > 1 && is_zero_duration(&try_duration) {
+            bail!("try_duration must be above zero with several upstreams; 0s stops retrying the next upstream");
+        }
+        let fail_duration = duration_or("fail_duration", &self.fail_duration, "30s")?;
+        if is_zero_duration(&fail_duration) {
+            bail!(
+                "fail_duration must be above zero; 0s turns off passive health checks and failover"
+            );
+        }
         Ok(Some(routes::Balancing {
             policy: self.lb_policy.unwrap_or_default(),
-            try_duration: duration_or("try_duration", &self.try_duration, "5s")?,
-            fail_duration: duration_or("fail_duration", &self.fail_duration, "30s")?,
+            try_duration,
+            fail_duration,
             active_health,
         }))
     }
@@ -589,6 +599,12 @@ fn duration_or(field: &str, given: &Option<String>, default: &str) -> Result<Str
         bail!("{field} must be a duration like 500ms, 10s, 1m30s or 1d, got {given:?}");
     }
     Ok(given.to_string())
+}
+
+fn is_zero_duration(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|number| !number.is_empty())
+        .all(|number| number.parse::<f64>() == Ok(0.0))
 }
 
 fn is_caddy_duration(text: &str) -> bool {
@@ -2196,5 +2212,32 @@ mod tests {
         for bad in ["", "10", "s", "10x", "-1s"] {
             assert!(!is_caddy_duration(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn balancing_rejects_zero_durations_that_break_failover() {
+        let zero_fail = BalancingArgs {
+            fail_duration: Some("0s".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(zero_fail.resolve(2).is_err());
+        let zero_try = BalancingArgs {
+            try_duration: Some("0ms".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(zero_try.resolve(2).is_err());
+        assert!(zero_try.resolve(1).unwrap().is_some());
+        assert!(is_zero_duration("0m0.0s"));
+        assert!(!is_zero_duration("0m1s"));
+    }
+
+    #[test]
+    fn balancing_trims_health_uri() {
+        let padded = BalancingArgs {
+            health_uri: Some("  /healthz ".into()),
+            ..BalancingArgs::default()
+        };
+        let balancing = padded.resolve(2).unwrap().unwrap();
+        assert_eq!(balancing.active_health.unwrap().uri, "/healthz");
     }
 }
