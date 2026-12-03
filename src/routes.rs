@@ -213,34 +213,9 @@ pub enum LbPolicy {
 }
 
 impl LbPolicy {
-    const ALL: [LbPolicy; 5] = [
-        LbPolicy::First,
-        LbPolicy::RoundRobin,
-        LbPolicy::Random,
-        LbPolicy::LeastConn,
-        LbPolicy::IpHash,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LbPolicy::First => "first",
-            LbPolicy::RoundRobin => "round_robin",
-            LbPolicy::Random => "random",
-            LbPolicy::LeastConn => "least_conn",
-            LbPolicy::IpHash => "ip_hash",
-        }
-    }
-
     pub fn parse(name: &str) -> Result<LbPolicy> {
-        Self::ALL
-            .into_iter()
-            .find(|p| p.as_str() == name)
-            .ok_or_else(|| {
-                anyhow!(
-                    "unknown lb_policy {name:?} (expected one of: {})",
-                    Self::ALL.map(LbPolicy::as_str).join(", ")
-                )
-            })
+        plugin_toolkit::serde_json::from_value(json!(name))
+            .map_err(|e| anyhow!("unknown lb_policy: {e}"))
     }
 }
 
@@ -262,7 +237,7 @@ pub struct ActiveHealth {
 
 fn load_balancing_json(b: &Balancing) -> Value {
     json!({
-        "selection_policy": { "policy": b.policy.as_str() },
+        "selection_policy": { "policy": b.policy },
         "try_duration": b.try_duration,
     })
 }
@@ -1562,7 +1537,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn build_route_renders_every_policy_name() {
+    fn every_policy_name_round_trips_through_build_and_parse() {
         for (policy, name) in [
             (LbPolicy::First, "first"),
             (LbPolicy::RoundRobin, "round_robin"),
