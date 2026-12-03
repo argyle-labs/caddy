@@ -614,28 +614,63 @@ fn is_caddy_duration(text: &str) -> bool {
     !text.is_empty()
 }
 
-/// Accepts a list or one comma-separated string, as the CLI's `upstream=a,b` sends.
+/// Trims each upstream and rejects empty, comma-carrying or repeated entries, keeping order.
+pub fn normalize_upstreams<S: AsRef<str>>(entries: &[S]) -> Result<Vec<String>> {
+    let mut upstreams: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let raw = entry.as_ref();
+        let upstream = raw.trim();
+        if upstream.is_empty() {
+            bail!("upstream list has an empty entry ({raw:?}); remove the stray comma or blank");
+        }
+        if upstream.contains(',') {
+            bail!("upstream {upstream:?} contains a comma; pass a list of addresses or one comma-separated string, not both");
+        }
+        if upstreams.iter().any(|seen| seen == upstream) {
+            bail!("upstream {upstream:?} is listed more than once");
+        }
+        upstreams.push(upstream.to_owned());
+    }
+    if upstreams.is_empty() {
+        bail!("pass at least one upstream");
+    }
+    Ok(upstreams)
+}
+
+/// Accepts a list taken literally, or one comma-separated string as the CLI's `upstream=a,b` sends.
 fn comma_separated<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: plugin_toolkit::serde::Deserializer<'de>,
 {
-    #[derive(plugin_toolkit::serde::Deserialize)]
-    #[serde(crate = "plugin_toolkit::serde", untagged)]
-    enum ListOrText {
-        List(Vec<String>),
-        Text(String),
+    use plugin_toolkit::serde::de::{Error, SeqAccess, Visitor};
+
+    struct UpstreamListVisitor;
+
+    impl<'de> Visitor<'de> for UpstreamListVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a list of upstream addresses or one comma-separated string")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
+            let entries: Vec<&str> = text.split(',').collect();
+            normalize_upstreams(&entries).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries: Vec<String> = Vec::new();
+            while let Some(entry) = seq.next_element::<String>()? {
+                entries.push(entry);
+            }
+            normalize_upstreams(&entries).map_err(A::Error::custom)
+        }
     }
-    let items = match plugin_toolkit::serde::Deserialize::deserialize(deserializer)? {
-        ListOrText::List(items) => items,
-        ListOrText::Text(text) => vec![text],
-    };
-    Ok(items
-        .iter()
-        .flat_map(|item| item.split(','))
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect())
+
+    deserializer.deserialize_any(UpstreamListVisitor)
 }
 
 #[orca_struct]
@@ -659,10 +694,7 @@ pub async fn set_route(
     adopted: Adoption,
 ) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
-    let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
-    if upstreams.is_empty() {
-        bail!("pass at least one upstream");
-    }
+    let upstreams = normalize_upstreams(&args.upstream)?;
     for u in &upstreams {
         check_dial(u)?;
     }
@@ -792,10 +824,7 @@ pub async fn create_route(
     adopted: Adoption,
 ) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
-    let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
-    if upstreams.is_empty() {
-        bail!("pass at least one upstream");
-    }
+    let upstreams = normalize_upstreams(&args.upstream)?;
     for u in &upstreams {
         check_dial(u)?;
     }
@@ -1987,6 +2016,95 @@ mod tests {
         assert_eq!(args.upstream, ["10.0.0.6:12000", "10.0.0.7:12000"]);
         assert_eq!(args.balancing.lb_policy, Some(routes::LbPolicy::RoundRobin));
         assert_eq!(args.balancing.health_uri.as_deref(), Some("/api/health"));
+    }
+
+    fn upstream_through_cli(value: &str) -> Result<Vec<String>> {
+        use plugin_toolkit::clap::{Args, Command, FromArgMatches};
+        let matches = RouteCreateArgs::augment_args(Command::new("route.create"))
+            .try_get_matches_from([
+                "route.create",
+                "--name",
+                "edge",
+                "--host",
+                "orca.example.com",
+                "--upstream",
+                value,
+            ])?;
+        normalize_upstreams(&RouteCreateArgs::from_arg_matches(&matches)?.upstream)
+    }
+
+    fn upstream_through_serde(upstream: Value) -> std::result::Result<Vec<String>, String> {
+        plugin_toolkit::serde_json::from_value::<RouteCreateArgs>(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": upstream,
+        }))
+        .map(|args| args.upstream)
+        .map_err(|e| e.to_string())
+    }
+
+    fn assert_cli_and_serde_agree(text: &str) -> std::result::Result<Vec<String>, String> {
+        let from_cli = upstream_through_cli(text).map_err(|e| e.to_string());
+        let from_serde = upstream_through_serde(json!(text));
+        match (&from_cli, &from_serde) {
+            (Ok(cli), Ok(serde)) => assert_eq!(cli, serde),
+            (Err(cli), Err(serde)) => assert!(
+                serde.starts_with(cli.as_str()),
+                "cli: {cli}\nserde: {serde}"
+            ),
+            _ => panic!("cli and serde disagree on {text:?}: {from_cli:?} vs {from_serde:?}"),
+        }
+        from_serde
+    }
+
+    #[test]
+    fn upstream_with_an_empty_entry_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree("a:1,,b:2").unwrap_err();
+        assert!(error.contains("empty entry"), "{error}");
+    }
+
+    #[test]
+    fn upstream_of_only_blanks_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree(" , ").unwrap_err();
+        assert!(error.contains("empty entry (\" \")"), "{error}");
+    }
+
+    #[test]
+    fn upstream_listed_twice_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree("a:1, a:1").unwrap_err();
+        assert!(
+            error.contains("\"a:1\" is listed more than once"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn upstream_comma_string_trims_identically_through_cli_and_serde() {
+        assert_eq!(
+            assert_cli_and_serde_agree(" a:1 , b:2").unwrap(),
+            ["a:1", "b:2"]
+        );
+    }
+
+    #[test]
+    fn upstream_list_entries_are_not_re_split() {
+        let error = upstream_through_serde(json!(["a:1,b:2", "c:3"])).unwrap_err();
+        assert!(error.contains("\"a:1,b:2\" contains a comma"), "{error}");
+        let error = upstream_through_serde(json!(["a:1", " ", "c:3"])).unwrap_err();
+        assert!(error.contains("empty entry"), "{error}");
+        let error = upstream_through_serde(json!(["a:1", "a:1"])).unwrap_err();
+        assert!(error.contains("listed more than once"), "{error}");
+    }
+
+    #[test]
+    fn upstream_of_the_wrong_type_names_the_expected_shape() {
+        let error = upstream_through_serde(json!(12000)).unwrap_err();
+        assert!(
+            error.contains("expected a list of upstream addresses or one comma-separated string"),
+            "{error}"
+        );
+        let error = upstream_through_serde(json!(["a:1", 12000])).unwrap_err();
+        assert!(error.contains("expected a string"), "{error}");
     }
 
     #[test]
