@@ -498,13 +498,195 @@ pub struct RouteSetArgs {
     /// internationalized names); `*.example.com` matches exactly one label.
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
-    /// Comma-separated on the CLI.
+    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
+    /// or `unix//path`. Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
+    #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
     /// Http server to edit; optional when the instance has exactly one.
     #[arg(long)]
     pub server: Option<String>,
+    /// Overwrite hand-tuned balancing on the existing route with the passed balancing options.
+    #[arg(long)]
+    #[serde(default)]
+    pub replace: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub balancing: BalancingArgs,
+}
+
+#[orca_struct(args)]
+pub struct BalancingArgs {
+    /// How Caddy picks among several upstreams. `first` (the default with more
+    /// than one upstream) sends traffic to the first healthy upstream in the
+    /// listed order and fails over down the list.
+    #[arg(long, value_parser = routes::LbPolicy::parse)]
+    pub lb_policy: Option<routes::LbPolicy>,
+    /// Path Caddy polls on each upstream to check health, e.g. `/api/health`.
+    /// Omit to rely on passive health only.
+    #[arg(long)]
+    pub health_uri: Option<String>,
+    /// Time between active health checks. Default `10s`.
+    #[arg(long)]
+    pub health_interval: Option<String>,
+    /// Time an active health check may take. Default `3s`.
+    #[arg(long)]
+    pub health_timeout: Option<String>,
+    /// How long a failed upstream is skipped after a proxied request to it fails. Default `30s`.
+    #[arg(long)]
+    pub fail_duration: Option<String>,
+    /// How long a request keeps retrying the next upstream before failing. Default `5s`.
+    #[arg(long)]
+    pub try_duration: Option<String>,
+}
+
+impl BalancingArgs {
+    fn is_empty(&self) -> bool {
+        self.lb_policy.is_none()
+            && self.health_uri.is_none()
+            && self.health_interval.is_none()
+            && self.health_timeout.is_none()
+            && self.fail_duration.is_none()
+            && self.try_duration.is_none()
+    }
+
+    /// Balancing for `upstream_count` upstreams; none for a lone upstream with no options.
+    pub fn resolve(&self, upstream_count: usize) -> Result<Option<routes::Balancing>> {
+        if upstream_count < 2 && self.is_empty() {
+            return Ok(None);
+        }
+        if self.health_uri.is_none()
+            && (self.health_interval.is_some() || self.health_timeout.is_some())
+        {
+            bail!("health_interval and health_timeout need health_uri");
+        }
+        let active_health = match self.health_uri.as_deref().map(str::trim) {
+            None => None,
+            Some(uri) if !uri.starts_with('/') => {
+                bail!("health_uri must be a path starting with '/', got {uri:?}")
+            }
+            Some(uri) => Some(routes::ActiveHealth {
+                uri: uri.to_string(),
+                interval: duration_or("health_interval", &self.health_interval, "10s")?,
+                timeout: duration_or("health_timeout", &self.health_timeout, "3s")?,
+            }),
+        };
+        let try_duration = duration_or("try_duration", &self.try_duration, "5s")?;
+        if upstream_count > 1 && is_zero_duration(&try_duration) {
+            bail!("try_duration must be above zero with several upstreams; 0s stops retrying the next upstream");
+        }
+        let fail_duration = duration_or("fail_duration", &self.fail_duration, "30s")?;
+        if is_zero_duration(&fail_duration) {
+            bail!(
+                "fail_duration must be above zero; 0s turns off passive health checks and failover"
+            );
+        }
+        Ok(Some(routes::Balancing {
+            policy: self.lb_policy.unwrap_or_default(),
+            try_duration,
+            fail_duration,
+            active_health,
+        }))
+    }
+}
+
+fn duration_or(field: &str, given: &Option<String>, default: &str) -> Result<String> {
+    let Some(given) = given else {
+        return Ok(default.to_string());
+    };
+    let given = given.trim();
+    if !is_caddy_duration(given) {
+        bail!("{field} must be a duration like 500ms, 10s, 1m30s or 1d, got {given:?}");
+    }
+    Ok(given.to_string())
+}
+
+fn is_zero_duration(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|number| !number.is_empty())
+        .all(|number| number.parse::<f64>() == Ok(0.0))
+}
+
+fn is_caddy_duration(text: &str) -> bool {
+    const UNITS: [&str; 8] = ["ns", "us", "µs", "ms", "s", "m", "h", "d"];
+    let mut rest = text;
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if number_len == 0 || rest[..number_len].parse::<f64>().is_err() {
+            return false;
+        }
+        rest = &rest[number_len..];
+        let Some(unit) = UNITS
+            .iter()
+            .filter(|u| rest.starts_with(*u))
+            .max_by_key(|u| u.len())
+        else {
+            return false;
+        };
+        rest = &rest[unit.len()..];
+    }
+    !text.is_empty()
+}
+
+/// Trims each upstream and rejects empty, comma-carrying or repeated entries, keeping order.
+pub fn normalize_upstreams<S: AsRef<str>>(entries: &[S]) -> Result<Vec<String>> {
+    let mut upstreams: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let raw = entry.as_ref();
+        let upstream = raw.trim();
+        if upstream.is_empty() {
+            bail!("upstream list has an empty entry ({raw:?}); remove the stray comma or blank");
+        }
+        if upstream.contains(',') {
+            bail!("upstream {upstream:?} contains a comma; pass a list of addresses or one comma-separated string, not both");
+        }
+        if upstreams.iter().any(|seen| seen == upstream) {
+            bail!("upstream {upstream:?} is listed more than once");
+        }
+        upstreams.push(upstream.to_owned());
+    }
+    if upstreams.is_empty() {
+        bail!("pass at least one upstream");
+    }
+    Ok(upstreams)
+}
+
+/// Accepts a list taken literally, or one comma-separated string as the CLI's `upstream=a,b` sends.
+fn comma_separated<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: plugin_toolkit::serde::Deserializer<'de>,
+{
+    use plugin_toolkit::serde::de::{Error, SeqAccess, Visitor};
+
+    struct UpstreamListVisitor;
+
+    impl<'de> Visitor<'de> for UpstreamListVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a list of upstream addresses or one comma-separated string")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
+            let entries: Vec<&str> = text.split(',').collect();
+            normalize_upstreams(&entries).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries: Vec<String> = Vec::new();
+            while let Some(entry) = seq.next_element::<String>()? {
+                entries.push(entry);
+            }
+            normalize_upstreams(&entries).map_err(A::Error::custom)
+        }
+    }
+
+    deserializer.deserialize_any(UpstreamListVisitor)
 }
 
 #[orca_struct]
@@ -528,13 +710,11 @@ pub async fn set_route(
     adopted: Adoption,
 ) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
-    let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
-    if upstreams.is_empty() {
-        bail!("pass at least one upstream");
-    }
+    let upstreams = normalize_upstreams(&args.upstream)?;
     for u in &upstreams {
         check_dial(u)?;
     }
+    let balancing = args.balancing.resolve(upstreams.len())?;
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
         let server = routes::choose_server(cfg, args.server.as_deref())?;
@@ -548,7 +728,14 @@ pub async fn set_route(
             &host,
             &[upstreams.clone(), existing].concat(),
         )?;
-        let edit = routes::upsert_route(cfg, &server, &host, &upstreams)?;
+        let request = match &balancing {
+            Some(balancing) if !args.balancing.is_empty() => routes::BalancingRequest::Chosen {
+                balancing,
+                replace: args.replace,
+            },
+            defaults => routes::BalancingRequest::Defaults(defaults.as_ref()),
+        };
+        let edit = routes::upsert_route(cfg, &server, &host, &upstreams, request)?;
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
@@ -621,9 +808,10 @@ pub struct RouteCreateArgs {
     /// internationalized names); `*.example.com` matches exactly one label.
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
-    /// Comma-separated on the CLI.
+    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
+    /// or `unix//path`. Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
+    #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
     /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
@@ -640,6 +828,9 @@ pub struct RouteCreateArgs {
     #[arg(long)]
     #[serde(default)]
     pub replace: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub balancing: BalancingArgs,
 }
 
 pub async fn create_route(
@@ -649,10 +840,7 @@ pub async fn create_route(
     adopted: Adoption,
 ) -> Result<(RouteSetReport, Adoption)> {
     let host = normalize_host(&args.host)?;
-    let upstreams: Vec<String> = args.upstream.iter().map(|u| u.trim().to_string()).collect();
-    if upstreams.is_empty() {
-        bail!("pass at least one upstream");
-    }
+    let upstreams = normalize_upstreams(&args.upstream)?;
     for u in &upstreams {
         check_dial(u)?;
     }
@@ -662,6 +850,7 @@ pub async fn create_route(
     let opts = routes::ProxyOptions {
         streaming: args.streaming,
         max_body_bytes: args.max_body_bytes,
+        balancing: args.balancing.resolve(upstreams.len())?,
     };
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
@@ -1293,6 +1482,7 @@ mod tests {
             streaming: false,
             max_body_bytes: Some(0),
             replace: false,
+            balancing: BalancingArgs::default(),
         };
         let e = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1791,5 +1981,263 @@ mod tests {
             assert!(w.is_empty(), "{w:?}");
         });
         assert!(db.lock().unwrap().ops.is_empty());
+    }
+
+    fn create_args_from(body: Value) -> RouteCreateArgs {
+        plugin_toolkit::serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn upstream_accepts_a_comma_separated_string() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": "10.0.0.6:12000, 10.0.0.7:12000,10.0.0.8:12000",
+        }));
+        assert_eq!(
+            args.upstream,
+            ["10.0.0.6:12000", "10.0.0.7:12000", "10.0.0.8:12000"]
+        );
+    }
+
+    #[test]
+    fn upstream_accepts_a_list() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": ["10.0.0.6:12000", "10.0.0.7:12000"],
+        }));
+        assert_eq!(args.upstream, ["10.0.0.6:12000", "10.0.0.7:12000"]);
+    }
+
+    #[test]
+    fn upstream_comma_list_parses_from_the_command_line() {
+        use plugin_toolkit::clap::{Args, Command, FromArgMatches};
+        let matches = RouteSetArgs::augment_args(Command::new("route.set"))
+            .try_get_matches_from([
+                "route.set",
+                "--name",
+                "edge",
+                "--host",
+                "orca.example.com",
+                "--upstream",
+                "10.0.0.6:12000,10.0.0.7:12000",
+                "--lb-policy",
+                "round_robin",
+                "--health-uri",
+                "/api/health",
+            ])
+            .unwrap();
+        let args = RouteSetArgs::from_arg_matches(&matches).unwrap();
+        assert_eq!(args.upstream, ["10.0.0.6:12000", "10.0.0.7:12000"]);
+        assert_eq!(args.balancing.lb_policy, Some(routes::LbPolicy::RoundRobin));
+        assert_eq!(args.balancing.health_uri.as_deref(), Some("/api/health"));
+    }
+
+    fn upstream_through_cli(value: &str) -> Result<Vec<String>> {
+        use plugin_toolkit::clap::{Args, Command, FromArgMatches};
+        let matches = RouteCreateArgs::augment_args(Command::new("route.create"))
+            .try_get_matches_from([
+                "route.create",
+                "--name",
+                "edge",
+                "--host",
+                "orca.example.com",
+                "--upstream",
+                value,
+            ])?;
+        normalize_upstreams(&RouteCreateArgs::from_arg_matches(&matches)?.upstream)
+    }
+
+    fn upstream_through_serde(upstream: Value) -> std::result::Result<Vec<String>, String> {
+        plugin_toolkit::serde_json::from_value::<RouteCreateArgs>(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": upstream,
+        }))
+        .map(|args| args.upstream)
+        .map_err(|e| e.to_string())
+    }
+
+    fn assert_cli_and_serde_agree(text: &str) -> std::result::Result<Vec<String>, String> {
+        let from_cli = upstream_through_cli(text).map_err(|e| e.to_string());
+        let from_serde = upstream_through_serde(json!(text));
+        match (&from_cli, &from_serde) {
+            (Ok(cli), Ok(serde)) => assert_eq!(cli, serde),
+            (Err(cli), Err(serde)) => assert!(
+                serde.starts_with(cli.as_str()),
+                "cli: {cli}\nserde: {serde}"
+            ),
+            _ => panic!("cli and serde disagree on {text:?}: {from_cli:?} vs {from_serde:?}"),
+        }
+        from_serde
+    }
+
+    #[test]
+    fn upstream_with_an_empty_entry_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree("a:1,,b:2").unwrap_err();
+        assert!(error.contains("empty entry"), "{error}");
+    }
+
+    #[test]
+    fn upstream_of_only_blanks_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree(" , ").unwrap_err();
+        assert!(error.contains("empty entry (\" \")"), "{error}");
+    }
+
+    #[test]
+    fn upstream_listed_twice_is_rejected_by_cli_and_serde() {
+        let error = assert_cli_and_serde_agree("a:1, a:1").unwrap_err();
+        assert!(
+            error.contains("\"a:1\" is listed more than once"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn upstream_comma_string_trims_identically_through_cli_and_serde() {
+        assert_eq!(
+            assert_cli_and_serde_agree(" a:1 , b:2").unwrap(),
+            ["a:1", "b:2"]
+        );
+    }
+
+    #[test]
+    fn upstream_list_entries_are_not_re_split() {
+        let error = upstream_through_serde(json!(["a:1,b:2", "c:3"])).unwrap_err();
+        assert!(error.contains("\"a:1,b:2\" contains a comma"), "{error}");
+        let error = upstream_through_serde(json!(["a:1", " ", "c:3"])).unwrap_err();
+        assert!(error.contains("empty entry"), "{error}");
+        let error = upstream_through_serde(json!(["a:1", "a:1"])).unwrap_err();
+        assert!(error.contains("listed more than once"), "{error}");
+    }
+
+    #[test]
+    fn upstream_of_the_wrong_type_names_the_expected_shape() {
+        let error = upstream_through_serde(json!(12000)).unwrap_err();
+        assert!(
+            error.contains("expected a list of upstream addresses or one comma-separated string"),
+            "{error}"
+        );
+        let error = upstream_through_serde(json!(["a:1", 12000])).unwrap_err();
+        assert!(error.contains("expected a string"), "{error}");
+    }
+
+    #[test]
+    fn balancing_options_deserialize_alongside_route_fields() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": "10.0.0.6:12000,10.0.0.7:12000",
+            "lb_policy": "least_conn",
+            "health_uri": "/api/health",
+            "health_interval": "15s",
+            "health_timeout": "2s",
+            "fail_duration": "1m",
+            "try_duration": "250ms",
+        }));
+        let balancing = args.balancing.resolve(2).unwrap().unwrap();
+        assert_eq!(
+            balancing,
+            routes::Balancing {
+                policy: routes::LbPolicy::LeastConn,
+                try_duration: "250ms".into(),
+                fail_duration: "1m".into(),
+                active_health: Some(routes::ActiveHealth {
+                    uri: "/api/health".into(),
+                    interval: "15s".into(),
+                    timeout: "2s".into(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn several_upstreams_default_to_preferred_order() {
+        let balancing = BalancingArgs::default().resolve(2).unwrap().unwrap();
+        assert_eq!(
+            balancing,
+            routes::Balancing {
+                policy: routes::LbPolicy::First,
+                try_duration: "5s".into(),
+                fail_duration: "30s".into(),
+                active_health: None,
+            }
+        );
+    }
+
+    #[test]
+    fn health_uri_fills_in_default_interval_and_timeout() {
+        let args = BalancingArgs {
+            health_uri: Some("/api/health".into()),
+            ..BalancingArgs::default()
+        };
+        let health = args.resolve(2).unwrap().unwrap().active_health.unwrap();
+        assert_eq!(
+            (health.interval.as_str(), health.timeout.as_str()),
+            ("10s", "3s")
+        );
+    }
+
+    #[test]
+    fn a_lone_upstream_without_options_gets_no_balancing() {
+        assert_eq!(BalancingArgs::default().resolve(1).unwrap(), None);
+        let with_health = BalancingArgs {
+            health_uri: Some("/healthz".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(with_health.resolve(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn balancing_rejects_bad_durations_and_paths() {
+        let bad_duration = BalancingArgs {
+            try_duration: Some("5 seconds".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(bad_duration.resolve(2).is_err());
+        let relative_uri = BalancingArgs {
+            health_uri: Some("api/health".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(relative_uri.resolve(2).is_err());
+        let interval_without_uri = BalancingArgs {
+            health_interval: Some("10s".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(interval_without_uri.resolve(2).is_err());
+        for good in ["500ms", "10s", "1m30s", "1.5h", "1d"] {
+            assert!(is_caddy_duration(good), "{good}");
+        }
+        for bad in ["", "10", "s", "10x", "-1s"] {
+            assert!(!is_caddy_duration(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn balancing_rejects_zero_durations_that_break_failover() {
+        let zero_fail = BalancingArgs {
+            fail_duration: Some("0s".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(zero_fail.resolve(2).is_err());
+        let zero_try = BalancingArgs {
+            try_duration: Some("0ms".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(zero_try.resolve(2).is_err());
+        assert!(zero_try.resolve(1).unwrap().is_some());
+        assert!(is_zero_duration("0m0.0s"));
+        assert!(!is_zero_duration("0m1s"));
+    }
+
+    #[test]
+    fn balancing_trims_health_uri() {
+        let padded = BalancingArgs {
+            health_uri: Some("  /healthz ".into()),
+            ..BalancingArgs::default()
+        };
+        let balancing = padded.resolve(2).unwrap().unwrap();
+        assert_eq!(balancing.active_health.unwrap().uri, "/healthz");
     }
 }

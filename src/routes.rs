@@ -186,6 +186,110 @@ fn listens_on_443(listen: &str) -> bool {
 pub struct ProxyOptions {
     pub streaming: bool,
     pub max_body_bytes: Option<u64>,
+    pub balancing: Option<Balancing>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    plugin_toolkit::serde::Serialize,
+    plugin_toolkit::serde::Deserialize,
+    plugin_toolkit::schemars::JsonSchema,
+)]
+#[serde(crate = "plugin_toolkit::serde")]
+#[schemars(crate = "plugin_toolkit::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum LbPolicy {
+    #[default]
+    First,
+    RoundRobin,
+    Random,
+    LeastConn,
+    IpHash,
+}
+
+impl LbPolicy {
+    pub fn parse(name: &str) -> Result<LbPolicy> {
+        plugin_toolkit::serde_json::from_value(json!(name))
+            .map_err(|e| anyhow!("unknown lb_policy: {e}"))
+    }
+}
+
+/// Upstream selection and failover for a route with several targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Balancing {
+    pub policy: LbPolicy,
+    pub try_duration: String,
+    pub fail_duration: String,
+    pub active_health: Option<ActiveHealth>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveHealth {
+    pub uri: String,
+    pub interval: String,
+    pub timeout: String,
+}
+
+fn load_balancing_json(b: &Balancing) -> Value {
+    json!({
+        "selection_policy": { "policy": b.policy },
+        "try_duration": b.try_duration,
+    })
+}
+
+fn health_checks_json(b: &Balancing) -> Value {
+    let mut checks = json!({ "passive": { "fail_duration": b.fail_duration } });
+    if let Some(active) = &b.active_health {
+        checks["active"] = json!({
+            "uri": active.uri,
+            "interval": active.interval,
+            "timeout": active.timeout,
+        });
+    }
+    checks
+}
+
+fn apply_balancing(proxy: &mut Value, balancing: &Balancing) {
+    proxy["load_balancing"] = load_balancing_json(balancing);
+    proxy["health_checks"] = health_checks_json(balancing);
+}
+
+fn clear_balancing(proxy: &mut Value) {
+    if let Some(proxy) = proxy.as_object_mut() {
+        proxy.remove("load_balancing");
+        proxy.remove("health_checks");
+    }
+}
+
+fn read_balancing(proxy: &Value) -> Option<Option<Balancing>> {
+    let (lb, checks) = match (proxy.get("load_balancing"), proxy.get("health_checks")) {
+        (None, None) => return Some(None),
+        (Some(lb), Some(checks)) => (lb, checks),
+        _ => return None,
+    };
+    let text = |v: &Value, path: &str| v.pointer(path).and_then(Value::as_str).map(str::to_owned);
+    let active_health = match checks.get("active") {
+        None => None,
+        Some(active) => Some(ActiveHealth {
+            uri: text(active, "/uri")?,
+            interval: text(active, "/interval")?,
+            timeout: text(active, "/timeout")?,
+        }),
+    };
+    let balancing = Balancing {
+        policy: LbPolicy::parse(&text(lb, "/selection_policy/policy")?).ok()?,
+        try_duration: text(lb, "/try_duration")?,
+        fail_duration: text(checks, "/passive/fail_duration")?,
+        active_health,
+    };
+    let renders_back =
+        load_balancing_json(&balancing) == *lb && health_checks_json(&balancing) == *checks;
+    renders_back.then_some(Some(balancing))
 }
 
 pub fn build_route(host: &str, upstreams: &[String], opts: &ProxyOptions) -> Value {
@@ -193,6 +297,9 @@ pub fn build_route(host: &str, upstreams: &[String], opts: &ProxyOptions) -> Val
     let mut proxy = json!({ "handler": "reverse_proxy", "upstreams": dials });
     if opts.streaming {
         proxy["flush_interval"] = json!(-1);
+    }
+    if let Some(balancing) = &opts.balancing {
+        apply_balancing(&mut proxy, balancing);
     }
     let mut handle = Vec::new();
     if let Some(max) = opts.max_body_bytes {
@@ -223,6 +330,7 @@ fn route_options(route: &Value) -> Option<ProxyOptions> {
     Some(ProxyOptions {
         streaming: proxy.get("flush_interval") == Some(&json!(-1)),
         max_body_bytes,
+        balancing: read_balancing(proxy)?,
     })
 }
 
@@ -389,11 +497,45 @@ pub fn host_route<'a>(
     }
 }
 
+pub enum BalancingRequest<'a> {
+    Defaults(Option<&'a Balancing>),
+    Chosen {
+        balancing: &'a Balancing,
+        replace: bool,
+    },
+}
+
+impl BalancingRequest<'_> {
+    fn new_route_balancing(&self) -> Option<&Balancing> {
+        match self {
+            BalancingRequest::Defaults(balancing) => *balancing,
+            BalancingRequest::Chosen { balancing, .. } => Some(balancing),
+        }
+    }
+}
+
+fn rebalance(proxy: &mut Value, host: &str, request: &BalancingRequest) -> Result<()> {
+    let has_balancing =
+        proxy.get("load_balancing").is_some() || proxy.get("health_checks").is_some();
+    let hand_tuned = read_balancing(proxy).is_none();
+    match request {
+        BalancingRequest::Defaults(None) => clear_balancing(proxy),
+        BalancingRequest::Defaults(Some(_)) if has_balancing => {}
+        BalancingRequest::Defaults(Some(defaults)) => apply_balancing(proxy, defaults),
+        BalancingRequest::Chosen { replace: false, .. } if hand_tuned => {
+            bail!("the route for {host} has hand-tuned balancing; pass replace to overwrite it")
+        }
+        BalancingRequest::Chosen { balancing, .. } => apply_balancing(proxy, balancing),
+    }
+    Ok(())
+}
+
 pub fn upsert_route(
     config: &mut Value,
     server: &str,
     host: &str,
     upstreams: &[String],
+    balancing: BalancingRequest,
 ) -> Result<RouteEdit> {
     let dials: Vec<Value> = upstreams.iter().map(|u| json!({ "dial": u })).collect();
     let pointer = routes_pointer(server);
@@ -413,7 +555,10 @@ pub fn upsert_route(
             proxies_mut(handle, &mut found);
         }
         match found.as_mut_slice() {
-            [only] => only["upstreams"] = Value::Array(dials),
+            [only] => {
+                only["upstreams"] = Value::Array(dials);
+                rebalance(only, host, &balancing)?;
+            }
             many => bail!(
                 "the route for {host} has {} reverse_proxy handlers; refusing to rewrite them all",
                 many.len()
@@ -440,9 +585,13 @@ pub fn upsert_route(
         });
     }
     let (at, warnings) = insertion_point(routes, host);
+    let mut proxy = json!({ "handler": "reverse_proxy", "upstreams": dials });
+    if let Some(balancing) = balancing.new_route_balancing() {
+        apply_balancing(&mut proxy, balancing);
+    }
     let route = json!({
         "match": [{ "host": [host] }],
-        "handle": [{ "handler": "reverse_proxy", "upstreams": dials }],
+        "handle": [proxy],
         "terminal": true,
     });
     routes.insert(at, route.clone());
@@ -900,7 +1049,14 @@ pub(crate) mod tests {
     #[test]
     fn upsert_updates_existing_host_in_place() {
         let mut cfg = sample();
-        let e = upsert_route(&mut cfg, "srv0", "a.example.com", &["10.0.0.9:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &["10.0.0.9:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.action, RouteAction::Updated);
         assert_eq!(e.index, 0);
         assert_eq!(routes(&cfg).len(), 2);
@@ -919,6 +1075,7 @@ pub(crate) mod tests {
             "srv0",
             "gitea.scottkey.me",
             &["10.0.0.22:3000".into()],
+            BalancingRequest::Defaults(None),
         )
         .unwrap();
         assert_eq!(
@@ -935,6 +1092,7 @@ pub(crate) mod tests {
             "srv0",
             "orca.scottkey.me",
             &["10.0.0.6:12000".into()],
+            BalancingRequest::Defaults(None),
         )
         .unwrap();
         assert_eq!(e.action, RouteAction::Inserted);
@@ -954,7 +1112,14 @@ pub(crate) mod tests {
                 1,
                 json!({"handle": [{"handler": "file_server"}], "terminal": true}),
             );
-        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.index, 1);
     }
 
@@ -978,6 +1143,7 @@ pub(crate) mod tests {
             "srv0",
             "orca.scottkey.me",
             &["10.0.0.6:12000".into()],
+            BalancingRequest::Defaults(None),
         )
         .unwrap();
         assert_eq!(e.index, 4);
@@ -1000,7 +1166,14 @@ pub(crate) mod tests {
                     {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "x:1"}]}]}
                 ]}]}),
             );
-        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.index, 1);
         assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
     }
@@ -1017,7 +1190,14 @@ pub(crate) mod tests {
                 ]}
             ]}
         ]);
-        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.index, 1);
         assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
         assert_eq!(
@@ -1036,7 +1216,14 @@ pub(crate) mod tests {
                 1,
                 json!({"handle": [{"handler": "error", "status_code": 503}]}),
             );
-        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.index, 1);
         assert_eq!(route_hosts(&routes(&cfg)[1]), vec!["b.example.com"]);
     }
@@ -1044,7 +1231,14 @@ pub(crate) mod tests {
     #[test]
     fn missing_routes_array_is_created() {
         let mut cfg = json!({"apps": {"http": {"servers": {"srv0": {"listen": [":443"]}}}}});
-        let e = upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.index, 0);
         assert_eq!(routes(&cfg).len(), 1);
     }
@@ -1052,9 +1246,23 @@ pub(crate) mod tests {
     #[test]
     fn upsert_is_idempotent() {
         let mut cfg = sample();
-        upsert_route(&mut cfg, "srv0", "b.example.com", &["10.0.0.7:80".into()]).unwrap();
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "b.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         let once = cfg.clone();
-        let e = upsert_route(&mut cfg, "srv0", "B.example.com", &["10.0.0.7:80".into()]).unwrap();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "B.example.com",
+            &["10.0.0.7:80".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
         assert_eq!(e.action, RouteAction::Unchanged);
         assert!(e.changes.is_empty());
         assert_eq!(cfg, once);
@@ -1067,6 +1275,7 @@ pub(crate) mod tests {
             "srv0",
             "a.scottkey.me",
             &["x:1".into()],
+            BalancingRequest::Defaults(None),
         )
         .unwrap_err()
         .to_string();
@@ -1075,13 +1284,25 @@ pub(crate) mod tests {
         let sub = &mut cfg["apps"]["http"]["servers"]["srv0"]["routes"][0]["handle"][0]["routes"];
         let extra = sub[0].clone();
         sub.as_array_mut().unwrap().push(extra);
-        let e = upsert_route(&mut cfg, "srv0", "gitea.scottkey.me", &["x:1".into()])
-            .unwrap_err()
-            .to_string();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "gitea.scottkey.me",
+            &["x:1".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("2 reverse_proxy handlers"), "{e}");
-        let e = upsert_route(&mut sample(), "srv0", "static.example.com", &["x:1".into()])
-            .unwrap_err()
-            .to_string();
+        let e = upsert_route(
+            &mut sample(),
+            "srv0",
+            "static.example.com",
+            &["x:1".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("not a reverse proxy"), "{e}");
     }
 
@@ -1100,9 +1321,15 @@ pub(crate) mod tests {
         ] {
             let mut cfg = with_matchers(m.clone());
             let before = cfg.clone();
-            let e = upsert_route(&mut cfg, "srv0", "a.example.com", &["x:1".into()])
-                .unwrap_err()
-                .to_string();
+            let e = upsert_route(
+                &mut cfg,
+                "srv0",
+                "a.example.com",
+                &["x:1".into()],
+                BalancingRequest::Defaults(None),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(e.contains("other conditions"), "{m}: {e}");
             let e = delete_route(&mut cfg, "srv0", "a.example.com")
                 .unwrap_err()
@@ -1115,9 +1342,15 @@ pub(crate) mod tests {
     #[test]
     fn nested_host_matchers_are_refused_for_upsert_and_delete() {
         let mut cfg = caddyfile_style();
-        let e = upsert_route(&mut cfg, "srv0", "jelly.scottkey.me", &["x:1".into()])
-            .unwrap_err()
-            .to_string();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "jelly.scottkey.me",
+            &["x:1".into()],
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("subroute of route 2"), "{e}");
         let e = delete_route(&mut cfg, "srv0", "jelly.scottkey.me")
             .unwrap_err()
@@ -1223,6 +1456,7 @@ pub(crate) mod tests {
         let opts = ProxyOptions {
             streaming: true,
             max_body_bytes: Some(1024),
+            balancing: None,
         };
         let e = create_route(
             &mut cfg,
@@ -1242,6 +1476,389 @@ pub(crate) mod tests {
         );
         assert_eq!(r["handle"][1]["flush_interval"], json!(-1));
         assert_eq!(route_hosts(&routes(&cfg)[3]), vec!["*.scottkey.me"]);
+    }
+
+    fn orca_daemons() -> Vec<String> {
+        ["10.0.0.6:12000", "10.0.0.7:12000", "10.0.0.8:12000"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn preferred_order() -> Balancing {
+        Balancing {
+            policy: LbPolicy::First,
+            try_duration: "5s".into(),
+            fail_duration: "30s".into(),
+            active_health: Some(ActiveHealth {
+                uri: "/api/health".into(),
+                interval: "10s".into(),
+                timeout: "3s".into(),
+            }),
+        }
+    }
+
+    fn with_balancing(balancing: Balancing) -> ProxyOptions {
+        ProxyOptions {
+            balancing: Some(balancing),
+            ..ProxyOptions::default()
+        }
+    }
+
+    fn proxy_of(route: &Value) -> &Value {
+        &route["handle"][0]
+    }
+
+    #[test]
+    fn build_route_renders_preferred_order_with_health_checks() {
+        let route = build_route(
+            "orca.scottkey.me",
+            &orca_daemons(),
+            &with_balancing(preferred_order()),
+        );
+        let proxy = proxy_of(&route);
+        assert_eq!(
+            proxy["load_balancing"],
+            json!({ "selection_policy": { "policy": "first" }, "try_duration": "5s" })
+        );
+        assert_eq!(
+            proxy["health_checks"],
+            json!({
+                "active": { "uri": "/api/health", "interval": "10s", "timeout": "3s" },
+                "passive": { "fail_duration": "30s" },
+            })
+        );
+        let dials: Vec<&str> = proxy["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["dial"].as_str().unwrap())
+            .collect();
+        assert_eq!(dials, orca_daemons());
+    }
+
+    #[test]
+    fn every_policy_name_round_trips_through_build_and_parse() {
+        for (policy, name) in [
+            (LbPolicy::First, "first"),
+            (LbPolicy::RoundRobin, "round_robin"),
+            (LbPolicy::Random, "random"),
+            (LbPolicy::LeastConn, "least_conn"),
+            (LbPolicy::IpHash, "ip_hash"),
+        ] {
+            let balancing = Balancing {
+                policy,
+                ..preferred_order()
+            };
+            let route = build_route("a.example.com", &orca_daemons(), &with_balancing(balancing));
+            assert_eq!(
+                proxy_of(&route)["load_balancing"]["selection_policy"]["policy"],
+                json!(name)
+            );
+            assert_eq!(LbPolicy::parse(name).unwrap(), policy);
+        }
+        assert!(LbPolicy::parse("weighted").is_err());
+    }
+
+    #[test]
+    fn build_route_without_active_health_keeps_only_passive_checks() {
+        let balancing = Balancing {
+            active_health: None,
+            ..preferred_order()
+        };
+        let route = build_route("a.example.com", &orca_daemons(), &with_balancing(balancing));
+        assert_eq!(
+            proxy_of(&route)["health_checks"],
+            json!({ "passive": { "fail_duration": "30s" } })
+        );
+    }
+
+    #[test]
+    fn build_route_without_balancing_leaves_caddy_defaults() {
+        let route = build_route("a.example.com", &orca_daemons(), &ProxyOptions::default());
+        assert!(proxy_of(&route).get("load_balancing").is_none());
+        assert!(proxy_of(&route).get("health_checks").is_none());
+    }
+
+    #[test]
+    fn create_with_the_same_balancing_is_a_no_op() {
+        let mut cfg = sample();
+        let opts = with_balancing(preferred_order());
+        create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &opts,
+            false,
+        )
+        .unwrap();
+        let once = cfg.clone();
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(cfg, once);
+    }
+
+    #[test]
+    fn create_with_different_balancing_needs_replace() {
+        let mut cfg = sample();
+        let opts = with_balancing(preferred_order());
+        create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &opts,
+            false,
+        )
+        .unwrap();
+        let longer_retry = with_balancing(Balancing {
+            try_duration: "10s".into(),
+            ..preferred_order()
+        });
+        let refused = create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &longer_retry,
+            false,
+        );
+        assert!(refused.unwrap_err().to_string().contains("replace"));
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &longer_retry,
+            true,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Updated);
+    }
+
+    #[test]
+    fn create_with_replace_applies_a_new_order() {
+        let mut cfg = sample();
+        let opts = with_balancing(preferred_order());
+        create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &orca_daemons(),
+            &opts,
+            false,
+        )
+        .unwrap();
+        let mut reordered = orca_daemons();
+        reordered.rotate_left(1);
+        assert!(create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &reordered,
+            &opts,
+            false
+        )
+        .is_err());
+        let e = create_route(
+            &mut cfg,
+            "srv0",
+            "orca.example.com",
+            &reordered,
+            &opts,
+            true,
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Updated);
+        let route = &routes(&cfg)[e.index];
+        assert_eq!(route_upstreams(route).unwrap(), reordered);
+        assert_eq!(route_options(route), Some(opts));
+    }
+
+    #[test]
+    fn hand_tuned_balancing_is_not_mistaken_for_ours() {
+        let mut route = build_route(
+            "a.example.com",
+            &orca_daemons(),
+            &with_balancing(preferred_order()),
+        );
+        route["handle"][0]["load_balancing"]["retries"] = json!(3);
+        assert_eq!(route_options(&route), None);
+    }
+
+    #[test]
+    fn upsert_applies_balancing_to_new_and_existing_routes() {
+        let mut cfg = sample();
+        let balancing = preferred_order();
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&balancing)),
+        )
+        .unwrap();
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&balancing)),
+        )
+        .unwrap();
+        for host in ["a.example.com", "new.example.com"] {
+            let (_, route) = host_route(&cfg, "srv0", host).unwrap().unwrap();
+            assert_eq!(
+                route_options(route).unwrap().balancing.as_ref(),
+                Some(&balancing),
+                "{host}"
+            );
+        }
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&balancing)),
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+    }
+
+    fn hand_tuned_route(cfg: &mut Value) -> usize {
+        upsert_route(
+            cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&preferred_order())),
+        )
+        .unwrap();
+        let (index, _) = host_route(cfg, "srv0", "new.example.com").unwrap().unwrap();
+        let proxy = &mut routes_mut(cfg, "srv0").unwrap()[index]["handle"][0];
+        proxy["load_balancing"]["selection_policy"]["policy"] = json!("round_robin");
+        proxy["load_balancing"]["retries"] = json!(3);
+        proxy["health_checks"]["active"] = json!({ "uri": "/health", "port": 9000 });
+        index
+    }
+
+    #[test]
+    fn set_without_options_keeps_hand_tuned_balancing() {
+        let mut cfg = sample();
+        hand_tuned_route(&mut cfg);
+        let tuned = cfg.clone();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&preferred_order())),
+        )
+        .unwrap();
+        assert_eq!(e.action, RouteAction::Unchanged);
+        assert_eq!(cfg, tuned);
+    }
+
+    #[test]
+    fn set_with_options_over_hand_tuned_balancing_needs_replace() {
+        let mut cfg = sample();
+        let index = hand_tuned_route(&mut cfg);
+        let chosen = Balancing {
+            try_duration: "10s".into(),
+            ..preferred_order()
+        };
+        let refused = upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Chosen {
+                balancing: &chosen,
+                replace: false,
+            },
+        );
+        assert!(refused.unwrap_err().to_string().contains("replace"));
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Chosen {
+                balancing: &chosen,
+                replace: true,
+            },
+        )
+        .unwrap();
+        let route = &routes(&cfg)[index];
+        assert_eq!(route_options(route).unwrap().balancing, Some(chosen));
+    }
+
+    #[test]
+    fn set_gives_a_route_without_balancing_the_defaults() {
+        let mut cfg = sample();
+        let defaults = preferred_order();
+        let e = upsert_route(
+            &mut cfg,
+            "srv0",
+            "a.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&defaults)),
+        )
+        .unwrap();
+        let route = &routes(&cfg)[e.index];
+        assert_eq!(route_options(route).unwrap().balancing, Some(defaults));
+    }
+
+    #[test]
+    fn shrinking_to_one_upstream_drops_balancing() {
+        let mut cfg = sample();
+        let single = vec!["10.0.0.5:8080".to_string()];
+        upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &orca_daemons(),
+            BalancingRequest::Defaults(Some(&preferred_order())),
+        )
+        .unwrap();
+        let shrunk = upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &single,
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
+        assert_eq!(shrunk.action, RouteAction::Updated);
+
+        let mut fresh = sample();
+        upsert_route(
+            &mut fresh,
+            "srv0",
+            "new.example.com",
+            &single,
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
+        assert_eq!(cfg, fresh);
+
+        let rerun = upsert_route(
+            &mut cfg,
+            "srv0",
+            "new.example.com",
+            &single,
+            BalancingRequest::Defaults(None),
+        )
+        .unwrap();
+        assert_eq!(rerun.action, RouteAction::Unchanged);
     }
 
     #[test]
@@ -1316,6 +1933,7 @@ pub(crate) mod tests {
         let opts = ProxyOptions {
             streaming: false,
             max_body_bytes: Some(1073741824),
+            balancing: None,
         };
         let e = create_route(
             &mut cfg,
@@ -1387,6 +2005,7 @@ pub(crate) mod tests {
         let streaming = ProxyOptions {
             streaming: true,
             max_body_bytes: None,
+            balancing: None,
         };
         assert!(create_route(
             &mut cfg,
