@@ -498,13 +498,140 @@ pub struct RouteSetArgs {
     /// internationalized names); `*.example.com` matches exactly one label.
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
-    /// Comma-separated on the CLI.
+    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
+    /// or `unix//path`. Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
+    #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
     /// Http server to edit; optional when the instance has exactly one.
     #[arg(long)]
     pub server: Option<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub balancing: BalancingArgs,
+}
+
+#[orca_struct(args)]
+pub struct BalancingArgs {
+    /// How Caddy picks among several upstreams. `first` (the default with more
+    /// than one upstream) sends traffic to the first healthy upstream in the
+    /// listed order and fails over down the list.
+    #[arg(long, value_parser = routes::LbPolicy::parse)]
+    pub lb_policy: Option<routes::LbPolicy>,
+    /// Path Caddy polls on each upstream to check health, e.g. `/api/health`.
+    /// Omit to rely on passive health only.
+    #[arg(long)]
+    pub health_uri: Option<String>,
+    /// Time between active health checks. Default `10s`.
+    #[arg(long)]
+    pub health_interval: Option<String>,
+    /// Time an active health check may take. Default `3s`.
+    #[arg(long)]
+    pub health_timeout: Option<String>,
+    /// How long a failed upstream is skipped after a proxied request to it fails. Default `30s`.
+    #[arg(long)]
+    pub fail_duration: Option<String>,
+    /// How long a request keeps retrying the next upstream before failing. Default `5s`.
+    #[arg(long)]
+    pub try_duration: Option<String>,
+}
+
+impl BalancingArgs {
+    fn is_empty(&self) -> bool {
+        self.lb_policy.is_none()
+            && self.health_uri.is_none()
+            && self.health_interval.is_none()
+            && self.health_timeout.is_none()
+            && self.fail_duration.is_none()
+            && self.try_duration.is_none()
+    }
+
+    /// Balancing for `upstream_count` upstreams; none for a lone upstream with no options.
+    pub fn resolve(&self, upstream_count: usize) -> Result<Option<routes::Balancing>> {
+        if upstream_count < 2 && self.is_empty() {
+            return Ok(None);
+        }
+        if self.health_uri.is_none()
+            && (self.health_interval.is_some() || self.health_timeout.is_some())
+        {
+            bail!("health_interval and health_timeout need health_uri");
+        }
+        let active_health = match &self.health_uri {
+            None => None,
+            Some(uri) if !uri.starts_with('/') => {
+                bail!("health_uri must be a path starting with '/', got {uri:?}")
+            }
+            Some(uri) => Some(routes::ActiveHealth {
+                uri: uri.clone(),
+                interval: duration_or("health_interval", &self.health_interval, "10s")?,
+                timeout: duration_or("health_timeout", &self.health_timeout, "3s")?,
+            }),
+        };
+        Ok(Some(routes::Balancing {
+            policy: self.lb_policy.unwrap_or_default(),
+            try_duration: duration_or("try_duration", &self.try_duration, "5s")?,
+            fail_duration: duration_or("fail_duration", &self.fail_duration, "30s")?,
+            active_health,
+        }))
+    }
+}
+
+fn duration_or(field: &str, given: &Option<String>, default: &str) -> Result<String> {
+    let Some(given) = given else {
+        return Ok(default.to_string());
+    };
+    let given = given.trim();
+    if !is_caddy_duration(given) {
+        bail!("{field} must be a duration like 500ms, 10s, 1m30s or 1d, got {given:?}");
+    }
+    Ok(given.to_string())
+}
+
+fn is_caddy_duration(text: &str) -> bool {
+    const UNITS: [&str; 8] = ["ns", "us", "µs", "ms", "s", "m", "h", "d"];
+    let mut rest = text;
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if number_len == 0 || rest[..number_len].parse::<f64>().is_err() {
+            return false;
+        }
+        rest = &rest[number_len..];
+        let Some(unit) = UNITS
+            .iter()
+            .filter(|u| rest.starts_with(*u))
+            .max_by_key(|u| u.len())
+        else {
+            return false;
+        };
+        rest = &rest[unit.len()..];
+    }
+    !text.is_empty()
+}
+
+/// Accepts a list or one comma-separated string, as the CLI's `upstream=a,b` sends.
+fn comma_separated<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: plugin_toolkit::serde::Deserializer<'de>,
+{
+    #[derive(plugin_toolkit::serde::Deserialize)]
+    #[serde(crate = "plugin_toolkit::serde", untagged)]
+    enum ListOrText {
+        List(Vec<String>),
+        Text(String),
+    }
+    let items = match plugin_toolkit::serde::Deserialize::deserialize(deserializer)? {
+        ListOrText::List(items) => items,
+        ListOrText::Text(text) => vec![text],
+    };
+    Ok(items
+        .iter()
+        .flat_map(|item| item.split(','))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 #[orca_struct]
@@ -535,6 +662,7 @@ pub async fn set_route(
     for u in &upstreams {
         check_dial(u)?;
     }
+    let balancing = args.balancing.resolve(upstreams.len())?;
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
         let server = routes::choose_server(cfg, args.server.as_deref())?;
@@ -548,7 +676,7 @@ pub async fn set_route(
             &host,
             &[upstreams.clone(), existing].concat(),
         )?;
-        let edit = routes::upsert_route(cfg, &server, &host, &upstreams)?;
+        let edit = routes::upsert_route(cfg, &server, &host, &upstreams, balancing.as_ref())?;
         let (tls, tls_changes) = tls::apply(cfg, &host, false);
         let mut changes = tls_changes;
         changes.extend(edit.changes);
@@ -621,9 +749,10 @@ pub struct RouteCreateArgs {
     /// internationalized names); `*.example.com` matches exactly one label.
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses: `host:port`, `[ipv6]:port` or `unix//path`.
-    /// Comma-separated on the CLI.
+    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
+    /// or `unix//path`. Comma-separated on the CLI.
     #[arg(long, value_delimiter = ',', required = true)]
+    #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
     /// Http server to edit; defaults to the one listening on :443, else the sole server.
     #[arg(long)]
@@ -640,6 +769,9 @@ pub struct RouteCreateArgs {
     #[arg(long)]
     #[serde(default)]
     pub replace: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub balancing: BalancingArgs,
 }
 
 pub async fn create_route(
@@ -662,6 +794,7 @@ pub async fn create_route(
     let opts = routes::ProxyOptions {
         streaming: args.streaming,
         max_body_bytes: args.max_body_bytes,
+        balancing: args.balancing.resolve(upstreams.len())?,
     };
     let base_url = c.base_url().to_string();
     let planned = commit(c, dry_run, |cfg| {
@@ -1293,6 +1426,7 @@ mod tests {
             streaming: false,
             max_body_bytes: Some(0),
             replace: false,
+            balancing: BalancingArgs::default(),
         };
         let e = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1791,5 +1925,147 @@ mod tests {
             assert!(w.is_empty(), "{w:?}");
         });
         assert!(db.lock().unwrap().ops.is_empty());
+    }
+
+    fn create_args_from(body: Value) -> RouteCreateArgs {
+        plugin_toolkit::serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn upstream_accepts_a_comma_separated_string() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": "10.0.0.6:12000, 10.0.0.7:12000,10.0.0.8:12000",
+        }));
+        assert_eq!(
+            args.upstream,
+            ["10.0.0.6:12000", "10.0.0.7:12000", "10.0.0.8:12000"]
+        );
+    }
+
+    #[test]
+    fn upstream_accepts_a_list() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": ["10.0.0.6:12000", "10.0.0.7:12000"],
+        }));
+        assert_eq!(args.upstream, ["10.0.0.6:12000", "10.0.0.7:12000"]);
+    }
+
+    #[test]
+    fn upstream_comma_list_parses_from_the_command_line() {
+        use plugin_toolkit::clap::{Args, Command, FromArgMatches};
+        let matches = RouteSetArgs::augment_args(Command::new("route.set"))
+            .try_get_matches_from([
+                "route.set",
+                "--name",
+                "edge",
+                "--host",
+                "orca.example.com",
+                "--upstream",
+                "10.0.0.6:12000,10.0.0.7:12000",
+                "--lb-policy",
+                "round_robin",
+                "--health-uri",
+                "/api/health",
+            ])
+            .unwrap();
+        let args = RouteSetArgs::from_arg_matches(&matches).unwrap();
+        assert_eq!(args.upstream, ["10.0.0.6:12000", "10.0.0.7:12000"]);
+        assert_eq!(args.balancing.lb_policy, Some(routes::LbPolicy::RoundRobin));
+        assert_eq!(args.balancing.health_uri.as_deref(), Some("/api/health"));
+    }
+
+    #[test]
+    fn balancing_options_deserialize_alongside_route_fields() {
+        let args = create_args_from(json!({
+            "name": "edge",
+            "host": "orca.example.com",
+            "upstream": "10.0.0.6:12000,10.0.0.7:12000",
+            "lb_policy": "least_conn",
+            "health_uri": "/api/health",
+            "health_interval": "15s",
+            "health_timeout": "2s",
+            "fail_duration": "1m",
+            "try_duration": "250ms",
+        }));
+        let balancing = args.balancing.resolve(2).unwrap().unwrap();
+        assert_eq!(
+            balancing,
+            routes::Balancing {
+                policy: routes::LbPolicy::LeastConn,
+                try_duration: "250ms".into(),
+                fail_duration: "1m".into(),
+                active_health: Some(routes::ActiveHealth {
+                    uri: "/api/health".into(),
+                    interval: "15s".into(),
+                    timeout: "2s".into(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn several_upstreams_default_to_preferred_order() {
+        let balancing = BalancingArgs::default().resolve(2).unwrap().unwrap();
+        assert_eq!(
+            balancing,
+            routes::Balancing {
+                policy: routes::LbPolicy::First,
+                try_duration: "5s".into(),
+                fail_duration: "30s".into(),
+                active_health: None,
+            }
+        );
+    }
+
+    #[test]
+    fn health_uri_fills_in_default_interval_and_timeout() {
+        let args = BalancingArgs {
+            health_uri: Some("/api/health".into()),
+            ..BalancingArgs::default()
+        };
+        let health = args.resolve(2).unwrap().unwrap().active_health.unwrap();
+        assert_eq!(
+            (health.interval.as_str(), health.timeout.as_str()),
+            ("10s", "3s")
+        );
+    }
+
+    #[test]
+    fn a_lone_upstream_without_options_gets_no_balancing() {
+        assert_eq!(BalancingArgs::default().resolve(1).unwrap(), None);
+        let with_health = BalancingArgs {
+            health_uri: Some("/healthz".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(with_health.resolve(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn balancing_rejects_bad_durations_and_paths() {
+        let bad_duration = BalancingArgs {
+            try_duration: Some("5 seconds".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(bad_duration.resolve(2).is_err());
+        let relative_uri = BalancingArgs {
+            health_uri: Some("api/health".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(relative_uri.resolve(2).is_err());
+        let interval_without_uri = BalancingArgs {
+            health_interval: Some("10s".into()),
+            ..BalancingArgs::default()
+        };
+        assert!(interval_without_uri.resolve(2).is_err());
+        for good in ["500ms", "10s", "1m30s", "1.5h", "1d"] {
+            assert!(is_caddy_duration(good), "{good}");
+        }
+        for bad in ["", "10", "s", "10x", "-1s"] {
+            assert!(!is_caddy_duration(bad), "{bad}");
+        }
     }
 }
