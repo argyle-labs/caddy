@@ -30,7 +30,7 @@ fn sensitive(key: &str) -> bool {
     is_sensitive_key(key)
         || n.contains("connectionstring")
         || n.ends_with("dsn")
-        || n.ends_with("uri")
+        || (n.ends_with("uri") && n != "uri")
 }
 
 const SENSITIVE_PARAMS: &[&str] = &[
@@ -285,6 +285,22 @@ mod tests {
         ] {
             assert!(r.redacted.contains(&p.to_string()), "{p}: {:?}", r.redacted);
         }
+    }
+
+    #[test]
+    fn bare_uri_keys_are_redacted_by_value_shape_only() {
+        let r = redact_config(json!({"health_checks": {"active": {"uri": "/api/health"}},
+            "a": {"uri": "https://ops:hunter2@h.example.com/x"},
+            "b": {"uri": "/check?token=abc&v=1"},
+            "c": {"mongo_uri": "mongodb-host/db"},
+            "d": {"uri": "u:pw@10.0.0.9:6379"}}));
+        let v = &r.config.0;
+        assert_eq!(v["health_checks"]["active"]["uri"], "/api/health");
+        assert_eq!(v["a"]["uri"], format!("https://{REDACTED}@h.example.com/x"));
+        assert_eq!(v["b"]["uri"], format!("/check?token={REDACTED}&v=1"));
+        assert_eq!(v["c"]["mongo_uri"], REDACTED);
+        assert_eq!(v["d"]["uri"], format!("{REDACTED}@10.0.0.9:6379"));
+        assert_eq!(r.redacted, ["/a/uri", "/b/uri", "/c/mongo_uri", "/d/uri"]);
     }
 
     #[test]
