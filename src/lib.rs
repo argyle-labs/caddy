@@ -122,12 +122,13 @@ mod tests {
                     .unwrap_or_else(|| panic!("unexpected url {url}"))
                     .to_string();
                 let method = req["method"].as_str().unwrap().to_string();
-                let body = match req["body"].as_array() {
-                    Some(b) if !b.is_empty() => {
-                        let bytes: Vec<u8> = b.iter().map(|x| x.as_u64().unwrap() as u8).collect();
-                        serde_json::from_slice(&bytes).unwrap()
-                    }
-                    _ => Value::Null,
+                let bytes = serde_json::from_value::<plugin_toolkit::abi::HttpRequest>(req.clone())
+                    .unwrap()
+                    .body;
+                let body = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
                 };
                 log.lock().unwrap().push(Call {
                     method: method.clone(),
@@ -138,8 +139,12 @@ mod tests {
                 let (status, headers, body) =
                     route(&method, &path).unwrap_or((404, vec![], "Not Found".into()));
                 Ok(
-                    json!({"status": status, "headers": headers, "body": body.into_bytes()})
-                        .to_string(),
+                    plugin_toolkit::serde_json::to_string(&plugin_toolkit::abi::HttpResponse {
+                        status,
+                        headers,
+                        body: body.into_bytes(),
+                    })
+                    .unwrap(),
                 )
             }),
             body,
@@ -257,7 +262,14 @@ mod tests {
         assert!(e.contains("changed concurrently"), "{e}");
         let e = plugin_toolkit::capsink::with_cap_sink(
             Box::new(|_: &str, _: &str| {
-                Ok(json!({"status": 412, "headers": [], "body": []}).to_string())
+                Ok(
+                    plugin_toolkit::serde_json::to_string(&plugin_toolkit::abi::HttpResponse {
+                        status: 412,
+                        headers: vec![],
+                        body: vec![],
+                    })
+                    .unwrap(),
+                )
             }),
             || block(c().patch("apps", &json!({}), None)).unwrap_err(),
         );

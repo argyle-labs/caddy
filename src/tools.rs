@@ -140,10 +140,12 @@ pub fn clear_stale_adoption(row: &mut crate::EndpointRow, adopted: Adoption) -> 
 
 #[orca_struct(args)]
 pub struct ListArgs {
-    /// Max endpoints to return this page (clamped to [1, 200]; default 50).
+    #[orca(description = "Max endpoints to return this page (clamped to [1, 200]; default 50).")]
     #[arg(long)]
     pub limit: Option<u32>,
-    /// Opaque cursor from a previous page's `nextCursor`. Omit for the first page.
+    #[orca(
+        description = "Opaque cursor from a previous page's `nextCursor`. Omit for the first page."
+    )]
     #[arg(long)]
     pub cursor: Option<String>,
 }
@@ -155,8 +157,13 @@ pub struct ListOutput {
     pub total: Option<u64>,
 }
 
-/// Registered caddy endpoints.
-#[orca_tool(domain = "caddy", verb = "list", role = "read")]
+#[orca_tool(
+    id = "01a267f6-bb1e-7ed1-9e8d-2ccb8d378cd0",
+    domain = "caddy",
+    verb = "list",
+    role = "read",
+    description = "Registered caddy endpoints."
+)]
 async fn caddy_list(args: ListArgs, _ctx: &ToolCtx) -> Result<ListOutput> {
     let mut endpoints: Vec<EndpointEntry> = endpoint_db::list()?.into_iter().map(entry).collect();
     endpoints.sort_by(|a, b| a.name.cmp(&b.name));
@@ -176,7 +183,7 @@ async fn caddy_list(args: ListArgs, _ctx: &ToolCtx) -> Result<ListOutput> {
 
 #[orca_struct(args)]
 pub struct EndpointArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
 }
@@ -186,8 +193,13 @@ pub struct DetailOutput {
     pub endpoint: EndpointEntry,
 }
 
-/// One registered caddy endpoint.
-#[orca_tool(domain = "caddy", verb = "detail", role = "read")]
+#[orca_tool(
+    id = "01a267f6-bb1e-7226-86da-4fbffce18ee4",
+    domain = "caddy",
+    verb = "detail",
+    role = "read",
+    description = "One registered caddy endpoint."
+)]
 async fn caddy_detail(args: EndpointArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
     Ok(DetailOutput {
         endpoint: entry(endpoint_db::require(&args.name)?),
@@ -200,18 +212,21 @@ pub struct CreateArgs {
     #[arg(long)]
     pub name: String,
     #[arg(long)]
-    #[orca(alias = "api_key")]
     pub api_key: String,
-    /// Reachable path(s), tried in order. Repeatable: `--route kind=url`
-    /// or a JSON object. e.g. `--route lan=http://10.0.0.5:2019`.
+    #[orca(
+        description = "Reachable path(s), tried in order. Repeatable: `--route kind=url` or a JSON object. e.g. `--route lan=http://10.0.0.5:2019`."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[orca(default)]
     pub routes: Vec<route::Route>,
 }
 
-/// Register a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
-/// is not settable here; only caddy.adopt records it.
-#[orca_tool(domain = "caddy", verb = "create")]
+#[orca_tool(
+    id = "01a267f6-bb1e-79ff-b54b-827c1a493e50",
+    domain = "caddy",
+    verb = "create",
+    description = "Register a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`) is not settable here; only caddy.adopt records it."
+)]
 async fn caddy_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
     runtime::validate_endpoint_name(&args.name)?;
     let row = crate::EndpointRow {
@@ -238,10 +253,10 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub name: String,
     #[arg(long)]
-    #[orca(alias = "api_key")]
     pub api_key: Option<String>,
-    /// Replace the reachable-path set. Repeatable: `--route kind=url`
-    /// or a JSON object. Omit to leave routes unchanged.
+    #[orca(
+        description = "Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON object. Omit to leave routes unchanged."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[orca(default)]
     pub routes: Vec<route::Route>,
@@ -255,9 +270,12 @@ pub struct UpdateOutput {
     pub applied: Vec<String>,
 }
 
-/// Patch a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`)
-/// is not settable here; only caddy.adopt records it.
-#[orca_tool(domain = "caddy", verb = "update")]
+#[orca_tool(
+    id = "01a267f6-bb1e-789a-93f4-ec8cb6f471e7",
+    domain = "caddy",
+    verb = "update",
+    description = "Patch a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`) is not settable here; only caddy.adopt records it."
+)]
 async fn caddy_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
     runtime::validate_endpoint_name(&args.name)?;
     let mut row = endpoint_db::get(&args.name)?
@@ -327,27 +345,34 @@ pub async fn status(c: &Caddy, config: &Value) -> Status {
     }
 }
 
-/// Http servers, reverse-proxy route count and live upstream count
-/// (`GET /config/`, `GET /reverse_proxy/upstreams`).
-#[orca_tool(domain = "caddy", verb = "status", role = "read")]
+#[orca_tool(
+    id = "01a267f6-bb1e-7a8c-8c20-e543e6b9b9b8",
+    domain = "caddy",
+    verb = "status",
+    role = "read",
+    description = "Http servers, reverse-proxy route count and live upstream count (`GET /config/`, `GET /reverse_proxy/upstreams`)."
+)]
 async fn caddy_status(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Status> {
     let c = connect(&args.name).await?;
     let snap = c.config().await?;
     Ok(status(&c, &snap.config).await)
 }
 
-/// The current config with secret-shaped keys and DNS provider / EAB settings
-/// redacted (`GET /config/`).
-#[orca_tool(domain = "caddy", verb = "config.get", role = "read")]
+#[orca_tool(
+    id = "01a267f6-bb1e-7335-b645-fba31b5332fd",
+    domain = "caddy",
+    verb = "config.get",
+    role = "read",
+    description = "The current config with secret-shaped keys and DNS provider / EAB settings redacted (`GET /config/`)."
+)]
 async fn caddy_config_get(args: EndpointArgs, _ctx: &ToolCtx) -> Result<JsonAny> {
     let snap = connect(&args.name).await?.config().await?;
     Ok(JsonAny(redact_value(snap.config)))
 }
 
-/// The current config for review, redacted like `caddy.config.get`, with the
-/// JSON pointer of every redacted value (`GET /config/`). It is not a restorable
-/// copy: back up Caddy's `autosave.json` through `service.backup` for that.
 #[orca_tool(
+    id = "01a267f6-bb1e-79e4-8e7c-1eaf8ce06f14",
+    description = "The current config for review, redacted like `caddy.config.get`, with the JSON pointer of every redacted value (`GET /config/`). It is not a restorable copy: back up Caddy's `autosave.json` through `service.backup` for that.",
     domain = "caddy",
     verb = "config.export",
     role = "read",
@@ -491,22 +516,26 @@ pub fn guard_self(config: &Value, base_url: &str, host: &str, upstreams: &[Strin
 
 #[orca_struct(args)]
 pub struct RouteSetArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
-    /// Hostname to route, e.g. `service.example.com`. ASCII only (punycode for
-    /// internationalized names); `*.example.com` matches exactly one label.
+    #[orca(
+        description = "Hostname to route, e.g. `service.example.com`. ASCII only (punycode for internationalized names); `*.example.com` matches exactly one label."
+    )]
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
-    /// or `unix//path`. Comma-separated on the CLI.
+    #[orca(
+        description = "Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port` or `unix//path`. Comma-separated on the CLI."
+    )]
     #[arg(long, value_delimiter = ',', required = true)]
     #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
-    /// Http server to edit; optional when the instance has exactly one.
+    #[orca(description = "Http server to edit; optional when the instance has exactly one.")]
     #[arg(long)]
     pub server: Option<String>,
-    /// Overwrite hand-tuned balancing on the existing route with the passed balancing options.
+    #[orca(
+        description = "Overwrite hand-tuned balancing on the existing route with the passed balancing options."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub replace: bool,
@@ -517,25 +546,30 @@ pub struct RouteSetArgs {
 
 #[orca_struct(args)]
 pub struct BalancingArgs {
-    /// How Caddy picks among several upstreams. `first` (the default with more
-    /// than one upstream) sends traffic to the first healthy upstream in the
-    /// listed order and fails over down the list.
+    #[orca(
+        description = "How Caddy picks among several upstreams. `first` (the default with more than one upstream) sends traffic to the first healthy upstream in the listed order and fails over down the list."
+    )]
     #[arg(long, value_parser = routes::LbPolicy::parse)]
     pub lb_policy: Option<routes::LbPolicy>,
-    /// Path Caddy polls on each upstream to check health, e.g. `/api/health`.
-    /// Omit to rely on passive health only.
+    #[orca(
+        description = "Path Caddy polls on each upstream to check health, e.g. `/api/health`. Omit to rely on passive health only."
+    )]
     #[arg(long)]
     pub health_uri: Option<String>,
-    /// Time between active health checks. Default `10s`.
+    #[orca(description = "Time between active health checks. Default `10s`.")]
     #[arg(long)]
     pub health_interval: Option<String>,
-    /// Time an active health check may take. Default `3s`.
+    #[orca(description = "Time an active health check may take. Default `3s`.")]
     #[arg(long)]
     pub health_timeout: Option<String>,
-    /// How long a failed upstream is skipped after a proxied request to it fails. Default `30s`.
+    #[orca(
+        description = "How long a failed upstream is skipped after a proxied request to it fails. Default `30s`."
+    )]
     #[arg(long)]
     pub fail_duration: Option<String>,
-    /// How long a request keeps retrying the next upstream before failing. Default `5s`.
+    #[orca(
+        description = "How long a request keeps retrying the next upstream before failing. Default `5s`."
+    )]
     #[arg(long)]
     pub try_duration: Option<String>,
 }
@@ -770,15 +804,9 @@ pub async fn set_route(
     Ok(planned.out)
 }
 
-/// Point a host at upstreams and make sure a TLS automation policy covers it,
-/// in one `If-Match` write of `/config/apps` computed from one snapshot. The
-/// route is planned first, so a refused route writes nothing. An uncovered
-/// host joins the subjects of the DNS-01 policy sharing at least two domain
-/// labels with it. An existing route that matches only by host has its single
-/// `reverse_proxy` upstreams replaced; otherwise a route is inserted ahead of
-/// any wildcard or catch-all route that would shadow it. `dryRun` returns the
-/// same report without writing.
 #[orca_tool(
+    id = "01a267f6-bb1e-7966-af14-651b26e001cb",
+    description = "Point a host at upstreams and make sure a TLS automation policy covers it, in one `If-Match` write of `/config/apps` computed from one snapshot. The route is planned first, so a refused route writes nothing. An uncovered host joins the subjects of the DNS-01 policy sharing at least two domain labels with it. An existing route that matches only by host has its single `reverse_proxy` upstreams replaced; otherwise a route is inserted ahead of any wildcard or catch-all route that would shadow it. `dryRun` returns the same report without writing.",
     domain = "caddy",
     verb = "route.set",
     role = "admin",
@@ -801,30 +829,39 @@ async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetRe
 
 #[orca_struct(args)]
 pub struct RouteCreateArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
-    /// Hostname to route, e.g. `service.example.com`. ASCII only (punycode for
-    /// internationalized names); `*.example.com` matches exactly one label.
+    #[orca(
+        description = "Hostname to route, e.g. `service.example.com`. ASCII only (punycode for internationalized names); `*.example.com` matches exactly one label."
+    )]
     #[arg(long)]
     pub host: String,
-    /// Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port`
-    /// or `unix//path`. Comma-separated on the CLI.
+    #[orca(
+        description = "Upstream dial addresses in preferred order: `host:port`, `[ipv6]:port` or `unix//path`. Comma-separated on the CLI."
+    )]
     #[arg(long, value_delimiter = ',', required = true)]
     #[serde(deserialize_with = "comma_separated")]
     pub upstream: Vec<String>,
-    /// Http server to edit; defaults to the one listening on :443, else the sole server.
+    #[orca(
+        description = "Http server to edit; defaults to the one listening on :443, else the sole server."
+    )]
     #[arg(long)]
     pub server: Option<String>,
-    /// Flush responses immediately (`flush_interval: -1`), for SSE and other
-    /// streaming upstreams.
+    #[orca(
+        description = "Flush responses immediately (`flush_interval: -1`), for SSE and other streaming upstreams."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub streaming: bool,
-    /// Cap request bodies at this many bytes. Caddy imposes no limit by default.
+    #[orca(
+        description = "Cap request bodies at this many bytes. Caddy imposes no limit by default."
+    )]
     #[arg(long)]
     pub max_body_bytes: Option<u64>,
-    /// Overwrite an existing route for the host whose upstreams or options differ.
+    #[orca(
+        description = "Overwrite an existing route for the host whose upstreams or options differ."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub replace: bool,
@@ -900,13 +937,9 @@ pub async fn create_route(
     Ok(planned.out)
 }
 
-/// Create a reverse-proxy route for a host on the http server listening on
-/// :443, relying on automatic HTTPS; an uncovered host joins the DNS-01 policy
-/// as in `caddy.route.set`. The same host, upstreams and options is a no-op; a
-/// host already routed differently is refused unless `replace`, which swaps in
-/// the new route whole. One `If-Match` write of `/config/apps`; `dryRun`
-/// returns the planned changes.
 #[orca_tool(
+    id = "01a267f6-bb1e-7aee-b634-70e8f71c7acc",
+    description = "Create a reverse-proxy route for a host on the http server listening on :443, relying on automatic HTTPS; an uncovered host joins the DNS-01 policy as in `caddy.route.set`. The same host, upstreams and options is a no-op; a host already routed differently is refused unless `replace`, which swaps in the new route whole. One `If-Match` write of `/config/apps`; `dryRun` returns the planned changes.",
     domain = "caddy",
     verb = "route.create",
     role = "admin",
@@ -929,16 +962,18 @@ async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<Rout
 
 #[orca_struct(args)]
 pub struct RouteDeleteArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
-    /// Hostname whose reverse-proxy route to remove.
+    #[orca(description = "Hostname whose reverse-proxy route to remove.")]
     #[arg(long)]
     pub host: String,
-    /// Http server to edit; defaults to the one listening on :443, else the sole server.
+    #[orca(
+        description = "Http server to edit; defaults to the one listening on :443, else the sole server."
+    )]
     #[arg(long)]
     pub server: Option<String>,
-    /// Succeed without changes when no route exists for the host.
+    #[orca(description = "Succeed without changes when no route exists for the host.")]
     #[arg(long)]
     #[serde(default)]
     pub ignore_missing: bool,
@@ -1028,13 +1063,9 @@ pub async fn delete_route(
     Ok(planned.out)
 }
 
-/// Remove the reverse-proxy route for a host, on the http server listening on
-/// :443 unless `server` is given; `ignore_missing` makes an absent host a
-/// no-op. A route shared with other hosts
-/// keeps serving them and only drops this host. Routes with non-host matchers,
-/// or hosts matched inside a subroute, are refused. One `If-Match` write of
-/// `/config/apps`; `dryRun` returns the report without writing.
 #[orca_tool(
+    id = "01a267f6-bb1e-7476-9fe1-e2389639cbfe",
+    description = "Remove the reverse-proxy route for a host, on the http server listening on :443 unless `server` is given; `ignore_missing` makes an absent host a no-op. A route shared with other hosts keeps serving them and only drops this host. Routes with non-host matchers, or hosts matched inside a subroute, are refused. One `If-Match` write of `/config/apps`; `dryRun` returns the report without writing.",
     domain = "caddy",
     verb = "route.delete",
     role = "admin",
@@ -1057,10 +1088,10 @@ async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<Rout
 
 #[orca_struct(args)]
 pub struct TlsEnsureArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
-    /// Hostname that needs a certificate.
+    #[orca(description = "Hostname that needs a certificate.")]
     #[arg(long)]
     pub host: String,
 }
@@ -1107,13 +1138,9 @@ pub async fn ensure_tls(
     Ok(planned.out)
 }
 
-/// Have Caddy obtain and renew a certificate for a host with no route. If no
-/// automation policy covers the host, it joins the subjects of the DNS-01
-/// policy sharing at least two domain labels with it; then the host is added
-/// to `apps.tls.certificates.automate`. Reports the covering policy's challenge
-/// type and warns when it is not DNS-01. Without a qualifying policy nothing is
-/// written. One `If-Match` write of `/config/apps`; `dryRun` previews.
 #[orca_tool(
+    id = "01a267f6-bb1e-74f2-83bf-a384d6fbbcd6",
+    description = "Have Caddy obtain and renew a certificate for a host with no route. If no automation policy covers the host, it joins the subjects of the DNS-01 policy sharing at least two domain labels with it; then the host is added to `apps.tls.certificates.automate`. Reports the covering policy's challenge type and warns when it is not DNS-01. Without a qualifying policy nothing is written. One `If-Match` write of `/config/apps`; `dryRun` previews.",
     domain = "caddy",
     verb = "tls.ensure",
     role = "admin",
@@ -1172,11 +1199,9 @@ pub async fn persist(c: &Caddy, dry_run: bool) -> Result<PersistReport> {
     Ok(planned.out)
 }
 
-/// Make sure Caddy autosaves admin-API changes to `autosave.json`
-/// (`admin.config.persist`, default true). Only an explicit `false` is
-/// rewritten, in one `If-Match` write of `/config/admin`. Caddy must run with
-/// `--resume` to start from the autosave. `dryRun` previews.
 #[orca_tool(
+    id = "01a267f6-bb1e-7266-9547-60303eada313",
+    description = "Make sure Caddy autosaves admin-API changes to `autosave.json` (`admin.config.persist`, default true). Only an explicit `false` is rewritten, in one `If-Match` write of `/config/admin`. Caddy must run with `--resume` to start from the autosave. `dryRun` previews.",
     domain = "caddy",
     verb = "config.persist",
     role = "admin",
@@ -1243,25 +1268,30 @@ pub enum AdoptAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitChange {
     pub unit: String,
-    /// Drop-in override written for `unit`; the packaged unit file is left untouched so
-    /// package upgrades that replace it neither clobber nor are blocked by the change.
+    #[orca(
+        description = "Drop-in override written for `unit`; the packaged unit file is left untouched so package upgrades that replace it neither clobber nor are blocked by the change."
+    )]
     pub drop_in: String,
     pub exec_start: String,
-    /// `None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes.
+    #[orca(
+        description = "`None` removes `ExecReload`: reloading the Caddyfile would discard admin-API changes."
+    )]
     pub exec_reload: Option<String>,
     pub autosave_path: String,
-    /// Checks the unit seam must pass before applying the change.
+    #[orca(description = "Checks the unit seam must pass before applying the change.")]
     pub preconditions: Vec<String>,
     pub reason: String,
     pub rollback: UnitRollback,
 }
 
-/// Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.
 #[orca_struct]
+#[orca(description = "Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitRollback {
     pub remove: Vec<String>,
-    /// Archived files to move back into place; empty because adoption archives nothing.
+    #[orca(
+        description = "Archived files to move back into place; empty because adoption archives nothing."
+    )]
     pub restore: Vec<String>,
 }
 
@@ -1298,9 +1328,13 @@ pub struct AdoptReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
     pub action: AdoptAction,
-    /// `admin.config.persist` in the `GET /config/` snapshot (unset means true).
+    #[orca(
+        description = "`admin.config.persist` in the `GET /config/` snapshot (unset means true)."
+    )]
     pub persist_before: bool,
-    /// `admin.config.persist` after this call: `persist_before` when `dryRun`, else true.
+    #[orca(
+        description = "`admin.config.persist` after this call: `persist_before` when `dryRun`, else true."
+    )]
     pub persist_after: bool,
     pub autosave: String,
     pub changes: Vec<Change>,
@@ -1312,11 +1346,12 @@ pub const AUTOSAVE: &str = "/var/lib/caddy/.config/caddy/autosave.json";
 
 #[orca_struct(args)]
 pub struct AdoptArgs {
-    /// Registered caddy endpoint name.
+    #[orca(description = "Registered caddy endpoint name.")]
     #[arg(long)]
     pub name: String,
-    /// Record that the host unit now starts with `--resume` and no longer
-    /// reloads the Caddyfile; route writes stop warning.
+    #[orca(
+        description = "Record that the host unit now starts with `--resume` and no longer reloads the Caddyfile; route writes stop warning."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub confirm_host: bool,
@@ -1360,14 +1395,9 @@ pub async fn adopt(
     })
 }
 
-/// Make the admin API this Caddy's source of truth: turn `admin.config.persist`
-/// back on if it is `false` (`PATCH /config/admin`), then mark the endpoint
-/// persist-ready. With persist already on, no writes are made. The unit change
-/// that makes Caddy start from the autosave is returned as `required_host_change` for the host's service
-/// manager to apply; until a `--confirm-host` run records it applied, route
-/// writes warn that a host reload discards API routes. `dryRun` reads and
-/// plans without writing or recording anything.
 #[orca_tool(
+    id = "01a267f6-bb1e-7d2f-98e8-88cfc65fb872",
+    description = "Make the admin API this Caddy's source of truth: turn `admin.config.persist` back on if it is `false` (`PATCH /config/admin`), then mark the endpoint persist-ready. With persist already on, no writes are made. The unit change that makes Caddy start from the autosave is returned as `required_host_change` for the host's service manager to apply; until a `--confirm-host` run records it applied, route writes warn that a host reload discards API routes. `dryRun` reads and plans without writing or recording anything.",
     domain = "caddy",
     verb = "adopt",
     role = "admin",
@@ -1407,11 +1437,9 @@ pub fn record_adoption(row: &mut crate::EndpointRow, confirm_host: bool, dry_run
     (row.persist_ready, row.host_confirmed) != before
 }
 
-/// Reload the running config unchanged: `GET /config/`, then `POST /config/`
-/// with the same body, `Cache-Control: must-revalidate` and `If-Match`
-/// (`POST /load` ignores `If-Match`), re-read on HTTP 412 up to three times.
-/// `dryRun` only reads.
 #[orca_tool(
+    id = "01a267f6-bb1e-70bb-88a8-697aa1db8f63",
+    description = "Reload the running config unchanged: `GET /config/`, then `POST /config/` with the same body, `Cache-Control: must-revalidate` and `If-Match` (`POST /load` ignores `If-Match`), re-read on HTTP 412 up to three times. `dryRun` only reads.",
     domain = "caddy",
     verb = "reload",
     role = "admin",
@@ -1422,9 +1450,13 @@ async fn caddy_reload(args: EndpointArgs, ctx: &ToolCtx) -> Result<ReloadReport>
     reload(&connect(&args.name).await?, ctx.dry_run()).await
 }
 
-/// Reverse-proxy routes (host → upstreams) across all http servers, including
-/// hosts matched inside subroutes (`nested`).
-#[orca_tool(domain = "caddy", verb = "route.list", role = "read")]
+#[orca_tool(
+    id = "01a267f6-bb1e-7c9a-aae4-40d5e3e49461",
+    domain = "caddy",
+    verb = "route.list",
+    role = "read",
+    description = "Reverse-proxy routes (host → upstreams) across all http servers, including hosts matched inside subroutes (`nested`)."
+)]
 async fn caddy_route_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<ProxyRoute>> {
     let snap = connect(&args.name).await?.config().await?;
     Ok(routes::list_routes(&snap.config))
@@ -1679,13 +1711,13 @@ mod tests {
                 let op = req["op"].as_str().unwrap().to_string();
                 db.ops.push(format!("{cap}:{op}"));
                 match (cap, op.as_str()) {
-                    ("db.op", "list") => Ok(json!({"rows": db.rows}).to_string()),
+                    ("db.op", "list") => Ok(json!({"rows": db.rows, "affected": 0}).to_string()),
                     ("db.op", "insert") => {
                         if let Some(e) = db.fail_insert.clone() {
                             return Err(e);
                         }
                         db.rows.push(req["row"].clone());
-                        Ok(json!({"affected": 1}).to_string())
+                        Ok(json!({"rows": [], "affected": 1}).to_string())
                     }
                     ("db.op", "update") => {
                         let id = text(&req["row"], "id");
@@ -1694,16 +1726,16 @@ mod tests {
                         match hit {
                             Some(r) if !misses => {
                                 *r = req["row"].clone();
-                                Ok(json!({"affected": 1}).to_string())
+                                Ok(json!({"rows": [], "affected": 1}).to_string())
                             }
-                            _ => Ok(json!({"affected": 0}).to_string()),
+                            _ => Ok(json!({"rows": [], "affected": 0}).to_string()),
                         }
                     }
                     ("db.op", "delete") => {
                         let key = req["key"].as_str().unwrap().to_string();
                         let before = db.rows.len();
                         db.rows.retain(|r| text(r, "id") != key);
-                        Ok(json!({"affected": before - db.rows.len()}).to_string())
+                        Ok(json!({"rows": [], "affected": before - db.rows.len()}).to_string())
                     }
                     ("secret.op", "set") => {
                         if db.fail_secret_set {
@@ -1714,9 +1746,11 @@ mod tests {
                             req["value"].as_str().unwrap().to_string(),
                         );
                         db.secrets.push(kv);
-                        Ok(json!({}).to_string())
+                        Ok(json!({"value": null, "found": true}).to_string())
                     }
-                    ("secret.op", "delete") => Ok(json!({"found": true}).to_string()),
+                    ("secret.op", "delete") => {
+                        Ok(json!({"value": null, "found": true}).to_string())
+                    }
                     _ => Err(format!("unexpected {cap}:{op}")),
                 }
             }),
