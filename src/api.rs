@@ -93,7 +93,7 @@ impl Caddy {
         Ok(match etag {
             Some(tag) => req.header(
                 "if-match",
-                plugin_toolkit::reqwest::header::HeaderValue::from_str(tag)
+                tag.parse::<plugin_toolkit::reqwest::header::HeaderValue>()
                     .map_err(|_| anyhow!("invalid etag"))?,
             ),
             None => req,

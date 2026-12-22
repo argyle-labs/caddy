@@ -1537,8 +1537,17 @@ mod tests {
 
     #[test]
     fn tools_declare_roles_and_dry_run() {
-        let role = |n| plugin_toolkit::dispatch::required_role(n);
-        let aware = plugin_toolkit::dispatch::dry_run_aware_names();
+        let role = |n: &str| {
+            plugin_toolkit::tool_registry::registered_tools()
+                .iter()
+                .find(|t| t.name() == n)
+                .map(|t| t.required_role())
+        };
+        let aware = plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .filter(|t| t.dry_run_aware())
+            .map(|t| t.name())
+            .collect::<Vec<_>>();
         for n in [
             "caddy.list",
             "caddy.detail",
@@ -1558,7 +1567,11 @@ mod tests {
             assert_eq!(role(n), Some("admin"), "{n}");
             assert!(!aware.contains(&n), "{n}");
         }
-        let gated = plugin_toolkit::dispatch::execute_gated_names();
+        let gated = plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .filter(|t| t.execute_gated())
+            .map(|t| t.name())
+            .collect::<Vec<_>>();
         assert!(WRITES.iter().all(|n| !gated.contains(n)));
     }
 
