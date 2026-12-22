@@ -405,8 +405,14 @@ mod tests {
                         json!({"name": "edge", "dryRun": true}),
                     ),
                 ] {
-                    let e =
-                        block(plugin_toolkit::dispatch::dispatch(tool, args, &ctx)).unwrap_err();
+                    let e = block(
+                        plugin_toolkit::tool_registry::registered_tools()
+                            .iter()
+                            .find(|t| t.name() == tool)
+                            .unwrap()
+                            .run_json(args, &ctx),
+                    )
+                    .unwrap_err();
                     let e = format!("{e:#}");
                     assert!(!e.contains("does not support dryRun"), "{tool}: {e}");
                     assert!(e.contains("unexpected secret.op"), "{tool}: {e}");
