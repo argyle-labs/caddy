@@ -1772,7 +1772,7 @@ mod tests {
     }
 
     fn ctx() -> ToolCtx {
-        let cfg = Arc::new(plugin_toolkit::contract::config::Config::load().unwrap());
+        let cfg = Arc::new(plugin_toolkit::contract::config::Config::sandboxed());
         ToolCtx::new(cfg)
     }
 

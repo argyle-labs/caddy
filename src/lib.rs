@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn write_verbs_accept_dry_run() {
-        let cfg = Arc::new(plugin_toolkit::contract::config::Config::load().unwrap());
+        let cfg = Arc::new(plugin_toolkit::contract::config::Config::sandboxed());
         let ctx = plugin_toolkit::contract::ToolCtx::new(cfg);
         plugin_toolkit::capsink::with_cap_sink(
             Box::new(|cap: &str, _: &str| Err(format!("unexpected {cap}"))),
