@@ -150,7 +150,10 @@ impl Caddy {
     }
 
     fn excerpt(&self, text: &str) -> String {
-        let text = redact(text.trim(), self.api_key.as_deref().unwrap_or(""));
+        let text = plugin_toolkit::scrub::redact_values(
+            text.trim(),
+            &[self.api_key.as_deref().unwrap_or("")],
+        );
         let text = plugin_toolkit::logging::scrub(&text);
         text.char_indices()
             .nth(ERROR_EXCERPT)
@@ -161,14 +164,6 @@ impl Caddy {
 
 pub const ERROR_EXCERPT: usize = 256;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
-
-pub fn redact(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(secret, "***")
-    }
-}
 
 pub fn check_segment(kind: &str, s: &str) -> Result<()> {
     if s.is_empty()
