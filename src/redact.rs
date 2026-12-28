@@ -5,7 +5,6 @@ use plugin_toolkit::scrub::{is_sensitive_key, REDACTED};
 use plugin_toolkit::serde_json::Value;
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct Redacted {
     pub config: plugin_toolkit::contract::JsonAny,
     pub redacted: Vec<String>,

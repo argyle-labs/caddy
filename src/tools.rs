@@ -322,7 +322,6 @@ pub fn config_warnings(config: &Value) -> Vec<String> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct Status {
     pub servers: Vec<String>,
     pub routes: usize,
@@ -724,7 +723,6 @@ where
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct RouteSetReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -980,7 +978,6 @@ pub struct RouteDeleteArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct RouteDeleteReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -1097,7 +1094,6 @@ pub struct TlsEnsureArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct TlsEnsureReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -1162,7 +1158,6 @@ async fn caddy_tls_ensure(args: TlsEnsureArgs, ctx: &ToolCtx) -> Result<TlsEnsur
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct PersistReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -1213,7 +1208,6 @@ async fn caddy_config_persist(args: EndpointArgs, ctx: &ToolCtx) -> Result<Persi
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct ReloadReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -1265,7 +1259,7 @@ pub enum AdoptAction {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct UnitChange {
     pub unit: String,
     #[orca(
@@ -1286,7 +1280,7 @@ pub struct UnitChange {
 
 #[orca_struct]
 #[orca(description = "Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.")]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct UnitRollback {
     pub remove: Vec<String>,
     #[orca(
@@ -1323,7 +1317,6 @@ pub fn required_host_change() -> UnitChange {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct AdoptReport {
     #[serde(rename = "dryRun")]
     pub dry_run: bool,

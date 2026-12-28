@@ -7,7 +7,7 @@ use crate::redact::strip_userinfo;
 use crate::tls::{host_matches, Change};
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct ProxyRoute {
     pub server: String,
     pub hosts: Vec<String>,
