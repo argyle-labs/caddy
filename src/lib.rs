@@ -1172,8 +1172,8 @@ mod tests {
 
     #[test]
     fn create_and_update_reject_adoption_fields() {
-        for field in ["persist_ready", "host_confirmed"] {
-            let mut body = json!({"name": "c", "api_key": KEY});
+        for field in ["persistReady", "hostConfirmed"] {
+            let mut body = json!({"name": "c", "apiKey": KEY});
             body[field] = json!(true);
             let e = serde_json::from_value::<tools::CreateArgs>(body)
                 .err()

@@ -6,8 +6,7 @@ use plugin_toolkit::serde_json::{Map, Value};
 use crate::redact::strip_userinfo;
 use crate::tls::{host_matches, Change};
 
-#[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[orca_struct(eq)]
 pub struct ProxyRoute {
     pub server: String,
     pub hosts: Vec<String>,

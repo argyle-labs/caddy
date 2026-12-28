@@ -44,7 +44,6 @@ pub enum Challenge {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct Change {
     pub path: String,
     pub before: Option<plugin_toolkit::contract::JsonAny>,
@@ -63,7 +62,7 @@ impl Change {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct TlsReport {
     pub host: String,
     pub action: TlsAction,
