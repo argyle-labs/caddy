@@ -47,10 +47,10 @@ fn entry(row: crate::EndpointRow) -> EndpointEntry {
 }
 
 pub const NOT_ADOPTED: &str = "this Caddy is not adopted: a restart or `caddy reload` of its \
-     Caddyfile discards admin-API changes; run caddy.adopt and apply its required_host_change";
+     Caddyfile discards admin-API changes; run caddy.adopt and apply its requiredHostChange";
 
 pub const HOST_RELOADS_CADDYFILE: &str = "persistence ready but host still reloads from Caddyfile \
-     — API routes will be lost on reload; apply required_host_change, then run \
+     — API routes will be lost on reload; apply requiredHostChange, then run \
      caddy.adopt --confirm-host";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,7 @@ pub struct CreateArgs {
     id = "01a267f6-bb1e-79ff-b54b-827c1a493e50",
     domain = "caddy",
     verb = "create",
-    description = "Register a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`) is not settable here; only caddy.adopt records it."
+    description = "Register a caddy endpoint. Adoption (`persistReady`, `hostConfirmed`) is not settable here; only caddy.adopt records it."
 )]
 async fn caddy_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<DetailOutput> {
     runtime::validate_endpoint_name(&args.name)?;
@@ -274,7 +274,7 @@ pub struct UpdateOutput {
     id = "01a267f6-bb1e-789a-93f4-ec8cb6f471e7",
     domain = "caddy",
     verb = "update",
-    description = "Patch a caddy endpoint. Adoption (`persist_ready`, `host_confirmed`) is not settable here; only caddy.adopt records it."
+    description = "Patch a caddy endpoint. Adoption (`persistReady`, `hostConfirmed`) is not settable here; only caddy.adopt records it."
 )]
 async fn caddy_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
     runtime::validate_endpoint_name(&args.name)?;
@@ -591,27 +591,27 @@ impl BalancingArgs {
         if self.health_uri.is_none()
             && (self.health_interval.is_some() || self.health_timeout.is_some())
         {
-            bail!("health_interval and health_timeout need health_uri");
+            bail!("healthInterval and healthTimeout need healthUri");
         }
         let active_health = match self.health_uri.as_deref().map(str::trim) {
             None => None,
             Some(uri) if !uri.starts_with('/') => {
-                bail!("health_uri must be a path starting with '/', got {uri:?}")
+                bail!("healthUri must be a path starting with '/', got {uri:?}")
             }
             Some(uri) => Some(routes::ActiveHealth {
                 uri: uri.to_string(),
-                interval: duration_or("health_interval", &self.health_interval, "10s")?,
-                timeout: duration_or("health_timeout", &self.health_timeout, "3s")?,
+                interval: duration_or("healthInterval", &self.health_interval, "10s")?,
+                timeout: duration_or("healthTimeout", &self.health_timeout, "3s")?,
             }),
         };
-        let try_duration = duration_or("try_duration", &self.try_duration, "5s")?;
+        let try_duration = duration_or("tryDuration", &self.try_duration, "5s")?;
         if upstream_count > 1 && is_zero_duration(&try_duration) {
-            bail!("try_duration must be above zero with several upstreams; 0s stops retrying the next upstream");
+            bail!("tryDuration must be above zero with several upstreams; 0s stops retrying the next upstream");
         }
-        let fail_duration = duration_or("fail_duration", &self.fail_duration, "30s")?;
+        let fail_duration = duration_or("failDuration", &self.fail_duration, "30s")?;
         if is_zero_duration(&fail_duration) {
             bail!(
-                "fail_duration must be above zero; 0s turns off passive health checks and failover"
+                "failDuration must be above zero; 0s turns off passive health checks and failover"
             );
         }
         Ok(Some(routes::Balancing {
@@ -1062,7 +1062,7 @@ pub async fn delete_route(
 
 #[orca_tool(
     id = "01a267f6-bb1e-7476-9fe1-e2389639cbfe",
-    description = "Remove the reverse-proxy route for a host, on the http server listening on :443 unless `server` is given; `ignore_missing` makes an absent host a no-op. A route shared with other hosts keeps serving them and only drops this host. Routes with non-host matchers, or hosts matched inside a subroute, are refused. One `If-Match` write of `/config/apps`; `dryRun` returns the report without writing.",
+    description = "Remove the reverse-proxy route for a host, on the http server listening on :443 unless `server` is given; `ignoreMissing` makes an absent host a no-op. A route shared with other hosts keeps serving them and only drops this host. Routes with non-host matchers, or hosts matched inside a subroute, are refused. One `If-Match` write of `/config/apps`; `dryRun` returns the report without writing.",
     domain = "caddy",
     verb = "route.delete",
     role = "admin",
@@ -1326,7 +1326,7 @@ pub struct AdoptReport {
     )]
     pub persist_before: bool,
     #[orca(
-        description = "`admin.config.persist` after this call: `persist_before` when `dryRun`, else true."
+        description = "`admin.config.persist` after this call: `persistBefore` when `dryRun`, else true."
     )]
     pub persist_after: bool,
     pub autosave: String,
@@ -1351,7 +1351,7 @@ pub struct AdoptArgs {
 }
 
 pub const CONFIRM_HOST_ORDER: &str =
-    "run caddy.adopt first, apply required_host_change, then caddy.adopt --confirm-host";
+    "run caddy.adopt first, apply requiredHostChange, then caddy.adopt --confirm-host";
 
 pub async fn adopt(
     c: &Caddy,
@@ -1390,7 +1390,7 @@ pub async fn adopt(
 
 #[orca_tool(
     id = "01a267f6-bb1e-7d2f-98e8-88cfc65fb872",
-    description = "Make the admin API this Caddy's source of truth: turn `admin.config.persist` back on if it is `false` (`PATCH /config/admin`), then mark the endpoint persist-ready. With persist already on, no writes are made. The unit change that makes Caddy start from the autosave is returned as `required_host_change` for the host's service manager to apply; until a `--confirm-host` run records it applied, route writes warn that a host reload discards API routes. `dryRun` reads and plans without writing or recording anything.",
+    description = "Make the admin API this Caddy's source of truth: turn `admin.config.persist` back on if it is `false` (`PATCH /config/admin`), then mark the endpoint persist-ready. With persist already on, no writes are made. The unit change that makes Caddy start from the autosave is returned as `requiredHostChange` for the host's service manager to apply; until a `--confirm-host` run records it applied, route writes warn that a host reload discards API routes. `dryRun` reads and plans without writing or recording anything.",
     domain = "caddy",
     verb = "adopt",
     role = "admin",
@@ -2169,12 +2169,12 @@ mod tests {
             "name": "edge",
             "host": "orca.example.com",
             "upstream": "10.0.0.6:12000,10.0.0.7:12000",
-            "lb_policy": "least_conn",
-            "health_uri": "/api/health",
-            "health_interval": "15s",
-            "health_timeout": "2s",
-            "fail_duration": "1m",
-            "try_duration": "250ms",
+            "lbPolicy": "least_conn",
+            "healthUri": "/api/health",
+            "healthInterval": "15s",
+            "healthTimeout": "2s",
+            "failDuration": "1m",
+            "tryDuration": "250ms",
         }));
         let balancing = args.balancing.resolve(2).unwrap().unwrap();
         assert_eq!(
