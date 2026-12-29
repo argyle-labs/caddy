@@ -26,7 +26,7 @@ pub async fn connect(name: &str) -> Result<Caddy> {
     let row = endpoint_db::require(name)?;
     require_routes(name, &row.routes)?;
     let base_url = route::resolve_reachable(name, &row.routes, false).await?;
-    Caddy::new(&base_url, key.as_ref().map(|k| k.expose_secret().as_str()))
+    Caddy::new(&base_url, key)
 }
 
 pub fn require_routes<T>(name: &str, routes: &[T]) -> Result<()> {
@@ -207,7 +207,6 @@ async fn caddy_detail(args: EndpointArgs, _ctx: &ToolCtx) -> Result<DetailOutput
 }
 
 #[orca_struct(args)]
-#[orca(deny_unknown)]
 pub struct CreateArgs {
     #[arg(long)]
     pub name: String,
@@ -248,7 +247,6 @@ async fn caddy_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<DetailOutput> 
 }
 
 #[orca_struct(args)]
-#[orca(deny_unknown)]
 pub struct UpdateArgs {
     #[arg(long)]
     pub name: String,
@@ -375,7 +373,7 @@ async fn caddy_config_get(args: EndpointArgs, _ctx: &ToolCtx) -> Result<JsonAny>
     domain = "caddy",
     verb = "config.export",
     role = "read",
-    execute_gated = false
+    core_planned = false
 )]
 async fn caddy_config_export(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Redacted> {
     let snap = connect(&args.name).await?.config().await?;
@@ -808,7 +806,7 @@ pub async fn set_route(
     domain = "caddy",
     verb = "route.set",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_route_set(args: RouteSetArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
@@ -941,7 +939,7 @@ pub async fn create_route(
     domain = "caddy",
     verb = "route.create",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_route_create(args: RouteCreateArgs, ctx: &ToolCtx) -> Result<RouteSetReport> {
@@ -1066,7 +1064,7 @@ pub async fn delete_route(
     domain = "caddy",
     verb = "route.delete",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_route_delete(args: RouteDeleteArgs, ctx: &ToolCtx) -> Result<RouteDeleteReport> {
@@ -1140,7 +1138,7 @@ pub async fn ensure_tls(
     domain = "caddy",
     verb = "tls.ensure",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_tls_ensure(args: TlsEnsureArgs, ctx: &ToolCtx) -> Result<TlsEnsureReport> {
@@ -1200,7 +1198,7 @@ pub async fn persist(c: &Caddy, dry_run: bool) -> Result<PersistReport> {
     domain = "caddy",
     verb = "config.persist",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_config_persist(args: EndpointArgs, ctx: &ToolCtx) -> Result<PersistReport> {
@@ -1258,8 +1256,7 @@ pub enum AdoptAction {
     Adopted,
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct UnitChange {
     pub unit: String,
     #[orca(
@@ -1278,9 +1275,10 @@ pub struct UnitChange {
     pub rollback: UnitRollback,
 }
 
-#[orca_struct]
-#[orca(description = "Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`.")]
-#[derive(PartialEq)]
+#[orca_struct(
+    partial_eq,
+    description = "Undo `UnitChange`, then `systemctl daemon-reload` and restart `unit`."
+)]
 pub struct UnitRollback {
     pub remove: Vec<String>,
     #[orca(
@@ -1394,7 +1392,7 @@ pub async fn adopt(
     domain = "caddy",
     verb = "adopt",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_adopt(args: AdoptArgs, ctx: &ToolCtx) -> Result<AdoptReport> {
@@ -1436,7 +1434,7 @@ pub fn record_adoption(row: &mut crate::EndpointRow, confirm_host: bool, dry_run
     domain = "caddy",
     verb = "reload",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true
 )]
 async fn caddy_reload(args: EndpointArgs, ctx: &ToolCtx) -> Result<ReloadReport> {
@@ -1562,7 +1560,7 @@ mod tests {
         }
         let gated = plugin_toolkit::tool_registry::registered_tools()
             .iter()
-            .filter(|t| t.execute_gated())
+            .filter(|t| t.core_planned())
             .map(|t| t.name())
             .collect::<Vec<_>>();
         assert!(WRITES.iter().all(|n| !gated.contains(n)));

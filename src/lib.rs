@@ -161,7 +161,11 @@ mod tests {
     }
 
     fn c() -> api::Caddy {
-        api::Caddy::new("http://c.test/", Some(KEY)).unwrap()
+        api::Caddy::new(
+            "http://c.test/",
+            Some(plugin_toolkit::secrets::Secret::new(KEY.to_string())),
+        )
+        .unwrap()
     }
 
     fn etag(tag: &str) -> Vec<(String, String)> {
