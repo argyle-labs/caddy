@@ -61,8 +61,7 @@ impl Change {
     }
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct TlsReport {
     pub host: String,
     pub action: TlsAction,

@@ -3,13 +3,14 @@
 use plugin_toolkit::api_client::ApiClientBuilder;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::reqwest::{Client as HttpClient, RequestBuilder};
+use plugin_toolkit::secrets::Secret;
 use plugin_toolkit::serde_json::{self, Value};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 pub struct Caddy {
     base_url: String,
-    api_key: Option<String>,
+    api_key: Option<Secret<String>>,
     http: HttpClient,
 }
 
@@ -37,14 +38,12 @@ pub fn is_conflict(e: &plugin_toolkit::anyhow::Error) -> bool {
 }
 
 impl Caddy {
-    pub fn new(base_url: &str, api_key: Option<&str>) -> Result<Self> {
-        let api_key = api_key.filter(|k| !k.is_empty()).map(str::to_string);
+    pub fn new(base_url: &str, api_key: Option<Secret<String>>) -> Result<Self> {
+        let api_key = api_key.filter(|k| !k.expose_secret().is_empty());
         let mut builder =
             ApiClientBuilder::new().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
         if let Some(key) = &api_key {
-            builder = builder
-                .bearer(key)
-                .map_err(|_| anyhow!("api_key is not a valid header value"))?;
+            builder = builder.bearer(key);
         }
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -152,7 +151,10 @@ impl Caddy {
     fn excerpt(&self, text: &str) -> String {
         let text = plugin_toolkit::scrub::redact_values(
             text.trim(),
-            &[self.api_key.as_deref().unwrap_or("")],
+            &[self
+                .api_key
+                .as_ref()
+                .map_or("", |k| k.expose_secret().as_str())],
         );
         let text = plugin_toolkit::logging::scrub(&text);
         text.char_indices()
