@@ -1,21 +1,26 @@
 # caddy plugin — roadmap
 
-The operational route-management surface is implemented (see below). This file
-tracks what's shipped vs. still intended.
+The admin-API client is implemented as library code; the plugin registers no
+tools and reaches the orca API only through generic seams.
 
 ## Control & configure Caddy — via the admin API on `:2019`
 
-Shipped (operational surface, driving the JSON config over the admin API):
+Implemented (library code over the JSON config):
 
-- **Reverse-proxy routes as first-class objects** — a `route` = hostname →
-  upstream(s) (`host:port`). `caddy.route.{list,set,delete}`; `set` is an
-  idempotent upsert. Adding a service is one orca call, not a hand-edited
-  Caddyfile. Edits are surgical (`PATCH .../routes`).
-- **Read config** — `caddy.config.get` (`GET /config/`).
-- **Reload** — `caddy.reload` re-applies the running config (`POST /config/` with `If-Match` and `Cache-Control: must-revalidate`).
-- **Status** — `caddy.status` (server/route/upstream counts).
-- **TLS coverage** — `caddy.tls.ensure`, run by `caddy.route.set`.
-- **Export / persist** — `caddy.config.export`, `caddy.config.persist`.
+- **Reverse-proxy routes** — a `route` = hostname → upstream(s) (`host:port`):
+  `routes::list_routes`, `set_endpoint_route` (idempotent upsert),
+  `create_endpoint_route`, `delete_endpoint_route`. Edits are surgical
+  (`PATCH /config/apps`).
+- **Read config** — `redact_value` / `redact_config` over `GET /config/`.
+- **Reload** — `reload` re-applies the running config (`POST /config/` with `If-Match` and `Cache-Control: must-revalidate`).
+- **Status** — `status` (server/route/upstream counts).
+- **TLS coverage** — `ensure_endpoint_tls`, also run by `set_endpoint_route`.
+- **Persist / adopt** — `persist`, `adopt_endpoint`.
+
+Waiting on orca core:
+
+- **Route-realizer seam** with TLS on the route — the route and TLS writes
+  above implement it once it lands on orca main.
 
 Not yet implemented — captured so the intent isn't lost:
 
