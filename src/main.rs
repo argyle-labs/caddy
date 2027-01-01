@@ -1,11 +1,15 @@
 plugin_toolkit::instrument::bootstrap!();
 
-#[allow(unused_imports)]
-use caddy::tools as _;
+use plugin_toolkit::contract::proxy::ProxyRoutes;
+use plugin_toolkit::plugin::PluginServer;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
-    plugin_toolkit::plugin::Plugin::named("caddy")
-        .tools(["caddy."])
+    PluginServer::named("caddy", plugin_toolkit::plugin_version!())
+        .instance_config::<caddy::instance::CaddyInstance>()
         .service(caddy::CaddyBackend::new("caddy"))
+        .proxy_backend(caddy::proxy::CaddyProxy)
+        .route_realizer(ProxyRoutes(caddy::proxy::CaddyProxy))
+        .cert_provider(caddy::cert::CaddyCerts)
+        .diagnostics(caddy::diagnostics::CaddyDiagnostics)
         .serve()
 }

@@ -1,12 +1,14 @@
-#![allow(clippy::disallowed_types)]
-
 use plugin_toolkit::api_client::ApiClientBuilder;
 use plugin_toolkit::prelude::*;
+use plugin_toolkit::reqwest::header::HeaderValue;
 use plugin_toolkit::reqwest::{Client as HttpClient, RequestBuilder};
 use plugin_toolkit::secrets::Secret;
 use plugin_toolkit::serde_json::{self, Value};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
+
+const REQUEST_TIMEOUT_SECS: u64 = 30;
+const ERROR_EXCERPT: usize = 256;
 
 pub struct Caddy {
     base_url: String,
@@ -21,21 +23,15 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Conflict {
-    pub op: String,
-}
+pub struct Conflict;
 
 impl std::fmt::Display for Conflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: config changed concurrently (HTTP 412)", self.op)
+        f.write_str("POST /config/: config changed concurrently (HTTP 412)")
     }
 }
 
 impl std::error::Error for Conflict {}
-
-pub fn is_conflict(e: &plugin_toolkit::anyhow::Error) -> bool {
-    e.downcast_ref::<Conflict>().is_some()
-}
 
 impl Caddy {
     pub fn new(base_url: &str, api_key: Option<Secret<String>>) -> Result<Self> {
@@ -56,12 +52,8 @@ impl Caddy {
         &self.base_url
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}/{}", self.base_url, path.trim_start_matches('/'))
-    }
-
-    fn config_url(&self, path: &str) -> String {
-        self.url(&format!("config/{}", path.trim_start_matches('/')))
+    fn config_url(&self) -> String {
+        format!("{}/config/", self.base_url)
     }
 
     async fn send(&self, req: RequestBuilder, op: &str) -> Result<(Option<String>, String)> {
@@ -80,7 +72,7 @@ impl Caddy {
             .await
             .map_err(|e| anyhow!("{op}: {}", self.excerpt(&e.to_string())))?;
         if status == 412 {
-            return Err(Conflict { op: op.to_string() }.into());
+            return Err(Conflict.into());
         }
         if !(200..300).contains(&status) {
             bail!("{op}: HTTP {status} {}", self.excerpt(&body));
@@ -88,20 +80,9 @@ impl Caddy {
         Ok((etag, body))
     }
 
-    fn if_match(req: RequestBuilder, etag: Option<&str>) -> Result<RequestBuilder> {
-        Ok(match etag {
-            Some(tag) => req.header(
-                "if-match",
-                tag.parse::<plugin_toolkit::reqwest::header::HeaderValue>()
-                    .map_err(|_| anyhow!("invalid etag"))?,
-            ),
-            None => req,
-        })
-    }
-
     pub async fn config(&self) -> Result<Snapshot> {
         let (etag, body) = self
-            .send(self.http.get(self.config_url("")), "GET /config/")
+            .send(self.http.get(self.config_url()), "GET /config/")
             .await?;
         let config = match body.trim() {
             "" | "null" => json!({}),
@@ -112,70 +93,44 @@ impl Caddy {
     }
 
     pub async fn replace(&self, config: &Value, etag: Option<&str>) -> Result<()> {
-        let req = self
+        let mut req = self
             .http
-            .post(self.config_url(""))
-            .header(
-                "cache-control",
-                plugin_toolkit::reqwest::header::HeaderValue::from_static("must-revalidate"),
-            )
+            .post(self.config_url())
+            .header("cache-control", HeaderValue::from_static("must-revalidate"))
             .json(config);
-        let req = Self::if_match(req, etag)?;
+        if let Some(tag) = etag {
+            let tag: HeaderValue = tag.parse().map_err(|_| anyhow!("invalid etag"))?;
+            req = req.header("if-match", tag);
+        }
         self.send(req, "POST /config/").await.map(drop)
     }
 
-    pub async fn patch(&self, path: &str, value: &Value, etag: Option<&str>) -> Result<()> {
-        let op = format!("PATCH /config/{path}");
-        let req = Self::if_match(self.http.patch(self.config_url(path)).json(value), etag)?;
-        self.send(req, &op).await.map(drop)
-    }
-
-    pub async fn put(&self, path: &str, value: &Value, etag: Option<&str>) -> Result<()> {
-        let op = format!("PUT /config/{path}");
-        let req = Self::if_match(self.http.put(self.config_url(path)).json(value), etag)?;
-        self.send(req, &op).await.map(drop)
-    }
-
-    pub async fn upstream_count(&self) -> Result<usize> {
-        let (_, body) = self
-            .send(
-                self.http.get(self.url("reverse_proxy/upstreams")),
-                "GET /reverse_proxy/upstreams",
-            )
-            .await?;
-        let v: Value = serde_json::from_str(&body)
-            .map_err(|e| anyhow!("GET /reverse_proxy/upstreams: unexpected response: {e}"))?;
-        Ok(v.as_array().map_or(0, Vec::len))
+    pub async fn edit(&self, change: impl Fn(&mut Value) -> Result<()>) -> Result<()> {
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let snap = self.config().await?;
+            let mut config = snap.config.clone();
+            change(&mut config)?;
+            if config == snap.config {
+                return Ok(());
+            }
+            match self.replace(&config, snap.etag.as_deref()).await {
+                Err(e) if e.downcast_ref::<Conflict>().is_some() => continue,
+                other => return other,
+            }
+        }
+        Err(Conflict.into())
     }
 
     fn excerpt(&self, text: &str) -> String {
-        let text = plugin_toolkit::scrub::redact_values(
-            text.trim(),
-            &[self
-                .api_key
-                .as_ref()
-                .map_or("", |k| k.expose_secret().as_str())],
-        );
+        let key = self
+            .api_key
+            .as_ref()
+            .map_or("", |k| k.expose_secret().as_str());
+        let text = plugin_toolkit::scrub::redact_values(text.trim(), &[key]);
         let text = plugin_toolkit::logging::scrub(&text);
-        text.char_indices()
-            .nth(ERROR_EXCERPT)
-            .map_or(&*text, |(i, _)| &text[..i])
-            .to_string()
+        text.chars().take(ERROR_EXCERPT).collect()
     }
-}
-
-pub const ERROR_EXCERPT: usize = 256;
-const REQUEST_TIMEOUT_SECS: u64 = 30;
-
-pub fn check_segment(kind: &str, s: &str) -> Result<()> {
-    if s.is_empty()
-        || !s
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        bail!("invalid {kind} {s:?}");
-    }
-    Ok(())
 }
 
 fn valid_label(l: &str) -> bool {
@@ -186,31 +141,20 @@ fn valid_label(l: &str) -> bool {
         && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-fn valid_hostname(h: &str) -> bool {
+pub fn valid_hostname(h: &str) -> bool {
     h.len() <= 253 && h.split('.').all(valid_label)
 }
 
-pub fn normalize_host(host: &str) -> Result<String> {
-    if !host.is_ascii() {
-        bail!("invalid host {host:?}: use the punycode (xn--) form of internationalized names");
+pub fn check_host(host: &str) -> Result<()> {
+    let bare = host.strip_prefix("*.").unwrap_or(host);
+    if !host.is_ascii() || host != host.to_ascii_lowercase() || !valid_hostname(bare) {
+        bail!("invalid host {host:?}: use lowercase punycode (xn--) names");
     }
-    let lower = host.to_ascii_lowercase();
-    let bare = lower.strip_prefix("*.").unwrap_or(&lower);
-    if !valid_hostname(bare) {
-        bail!("invalid host {host:?}");
-    }
-    Ok(lower)
+    Ok(())
 }
 
 pub fn check_dial(dial: &str) -> Result<()> {
-    let bad =
-        || anyhow!("invalid upstream {dial:?}: expected host:port, [ipv6]:port or unix//path");
-    if let Some(path) = dial.strip_prefix("unix//") {
-        if path.is_empty() || path.chars().any(|c| c.is_whitespace() || c == '{') {
-            return Err(bad());
-        }
-        return Ok(());
-    }
+    let bad = || anyhow!("invalid upstream {dial:?}: expected host:port or [ipv6]:port");
     let (host, port) = dial.rsplit_once(':').ok_or_else(bad)?;
     if port.parse::<u16>().map_or(true, |p| p == 0) {
         return Err(bad());
